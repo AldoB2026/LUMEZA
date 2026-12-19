@@ -1,0 +1,1604 @@
+/* Lumeza · punto de venta (piloto) — app de caja, dueños y administración.
+   Habla solo con funciones pos_* de Supabase. */
+'use strict';
+
+// ====== Configuración (se llena al instalar) ======
+const CFG = {
+  url: 'https://sdhmsrhnuxnhsuchozim.supabase.co',
+  key: 'sb_publishable_8T08zsa9bztEYcL3eqojsg_2PK8fcfs',
+};
+
+// ====== Utilidades ======
+const $ = (s, r = document) => r.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const mxn = (n) => {
+  const v = Number(n || 0);
+  return (v < 0 ? '−' : '') + '$' + Math.abs(v).toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+};
+const mxnSigno = (n) => (Number(n) > 0 ? '+' : '') + mxn(n);
+const hora = (t) => (t ? new Date(t).toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' }) : '');
+const fechaHora = (t) => (t ? new Date(t).toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+  const r = (Math.random() * 16) | 0; return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+}));
+const store = {
+  get(k, d = null) { try { const v = localStorage.getItem('pos.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('pos.' + k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem('pos.' + k); } catch {} },
+};
+const DENOMS = [
+  { v: '1000', l: '$1,000', b: true }, { v: '500', l: '$500', b: true }, { v: '200', l: '$200', b: true },
+  { v: '100', l: '$100', b: true }, { v: '50', l: '$50', b: true }, { v: '20', l: '$20', b: true },
+  { v: '10', l: '$10' }, { v: '5', l: '$5' }, { v: '2', l: '$2' }, { v: '1', l: '$1' }, { v: '0.5', l: '$0.50' },
+];
+
+class ApiError extends Error {
+  constructor(raw) {
+    const [code, msg] = String(raw || '').includes('|') ? String(raw).split('|') : ['ERROR', raw || 'Error desconocido'];
+    super(msg); this.code = code;
+  }
+}
+class SinRed extends Error {}
+
+async function api(fn, args = {}, reintento = false) {
+  let res;
+  try {
+    res = await fetch(`${CFG.url}/rest/v1/rpc/${fn}`, {
+      method: 'POST',
+      // Las claves nuevas de Supabase (sb_publishable_…) van solo en "apikey"; las antiguas (JWT) también en Authorization
+      headers: CFG.key.startsWith('sb_') ? { apikey: CFG.key, 'Content-Type': 'application/json' }
+        : { apikey: CFG.key, Authorization: `Bearer ${CFG.key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(args),
+    });
+  } catch (e) {
+    setOnline(false); throw new SinRed('Sin conexión a internet');
+  }
+  setOnline(true);
+  const txt = await res.text();
+  const data = txt ? JSON.parse(txt) : null;
+  if (!res.ok) {
+    const err = new ApiError(data && (data.message || data.error) || res.statusText);
+    if (err.code === 'SESION_INVALIDA') { salir(true); }
+    if (err.code === 'UBICACION' && !reintento && S.sesion) {
+      const ok = await verificarUbicacion();
+      if (ok) return api(fn, args, true);
+      err.silencioso = true;
+    }
+    throw err;
+  }
+  if (data && typeof data === 'object' && !Array.isArray(data) && typeof data.error === 'string') throw new ApiError(data.error);
+  return data;
+}
+
+
+// ====== Ubicación (empleados solo dentro del negocio) ======
+function leerGps() {
+  return new Promise((resolve) => {
+    if (!navigator.geolocation) return resolve({ error: 'Este equipo no tiene ubicación.' });
+    navigator.geolocation.getCurrentPosition(
+      (p) => resolve({ lat: p.coords.latitude, lng: p.coords.longitude, precision: p.coords.accuracy }),
+      (e) => resolve({ error: e.code === 1 ? 'Diste "no permitir". Activa el permiso de ubicación para este sitio en los ajustes del navegador.' : 'No se pudo obtener la ubicación. Revisa que el GPS esté encendido.' }),
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
+  });
+}
+let verificando = null;
+function verificarUbicacion() {
+  if (verificando) return verificando;
+  verificando = (async () => {
+    const g = await leerGps();
+    try {
+      const r = await api('pos_ubicacion', { p_token: S.sesion.token, p_lat: g.lat ?? null, p_lng: g.lng ?? null, p_precision: g.precision ?? null }, true);
+      S.requiereUbic = r.requiere;
+      S.ubicBloqueo = r.ok ? null : { mensaje: g.error || r.mensaje, distancia: r.distancia, motivo: r.motivo };
+    } catch (e) { if (e instanceof SinRed) return false; S.ubicBloqueo = { mensaje: e.message }; }
+    render();
+    return !S.ubicBloqueo;
+  })();
+  verificando.finally(() => { verificando = null; });
+  return verificando;
+}
+function vistaFuera() {
+  const b = S.ubicBloqueo; const u = S.sesion.usuario;
+  const d = b.distancia != null ? (b.distancia >= 1000 ? (b.distancia / 1000).toFixed(1) + ' km' : Math.round(b.distancia) + ' m') : '';
+  return `<div class="tfs" style="background:var(--coral)"><div class="tfs-in">
+    <div style="margin:0 auto;width:84px;height:84px;border-radius:26px;background:rgba(255,255,255,.55);display:grid;place-items:center"><svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg></div>
+    <div class="tfs-saludo">${esc(u.nombre.split(' ')[0])}</div>
+    <div class="tfs-prod" style="font-size:clamp(30px,8vw,52px)">${b.motivo === 'fuera' ? 'Estás fuera del Modelorama' : 'Necesitamos tu ubicación'}</div>
+    <p class="tfs-sub">${b.motivo === 'fuera' ? `${d ? `Estás a ${d}. ` : ''}La app de empleado solo funciona dentro del negocio.` : esc(b.mensaje || '')}</p>
+    <button class="btn dark big block" data-act="ubic-reintentar" style="white-space:normal;line-height:1.2">Ya llegué, revisar otra vez</button>
+    <button class="tfs-luego" data-act="salir">Salir</button>
+  </div></div>`;
+}
+
+// ====== Estado ======
+const S = {
+  llave: store.get('llave'),
+  sesion: store.get('sesion'),       // {token, usuario, negocio}
+  vista: 'caja',
+  estado: null,                       // pos_estado
+  productos: store.get('productos', []),
+  ticket: [],                          // [{tipo, producto_id, nombre, precio, cantidad} | {tipo:'descuento', solicitud_id, monto, motivo}]
+  filtro: '', categoria: '__rapidos',
+  online: true,
+  tablero: null, admin: null, adminTab: 'usuarios',
+  ultimaAccion: Date.now(),
+};
+
+function setOnline(v) {
+  if (S.online !== v) { S.online = v; const d = $('#net'); if (d) render(); }
+}
+
+// ====== Avisos y modales ======
+let toastT;
+function toast(msg, err = false) {
+  const el = $('#toast');
+  el.innerHTML = `<div class="toast ${err ? 'err' : ''}" role="status">${esc(msg)}</div>`;
+  clearTimeout(toastT); toastT = setTimeout(() => (el.innerHTML = ''), err ? 5000 : 2600);
+}
+function showErr(e) { if (e && e.silencioso) return; toast(e instanceof SinRed ? 'Sin conexión. Revisa el internet.' : e.message, true); }
+function modal(html) { $('#modal').innerHTML = html ? `<div class="overlay"><div class="modal" role="dialog" aria-modal="true">${html}</div></div>` : ''; }
+function cerrarModal() { modal(''); }
+
+// PIN en modal: devuelve el PIN o null
+function pedirPin(titulo, detalle = '') {
+  return new Promise((resolve) => {
+    let pin = '';
+    const pintar = () => {
+      modal(`<h2>${esc(titulo)}</h2>${detalle ? `<p class="muted" style="margin:0">${detalle}</p>` : ''}
+        <div class="pindots">${[0, 1, 2, 3, 4, 5].slice(0, Math.max(4, pin.length)).map((i) => `<i class="${i < pin.length ? 'f' : ''}"></i>`).join('')}</div>
+        <div class="pinpad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => `<button data-pin="${d}">${d}</button>`).join('')}
+          <button class="k2" data-pin="x">Cancelar</button><button data-pin="0">0</button><button class="k2" data-pin="b">Borrar</button></div>
+        <button class="btn primary big block" data-pin="ok" ${pin.length < 4 ? 'disabled' : ''}>Confirmar</button>`);
+    };
+    const onKey = (ev) => {
+      const k = /^[0-9]$/.test(ev.key) ? ev.key : { Backspace: 'b', Enter: 'ok', Escape: 'x' }[ev.key];
+      if (!k) return;
+      ev.preventDefault(); ev.stopPropagation(); tecla(k);
+    };
+    const tecla = (k) => {
+      if (k === 'x') return fin(null);
+      if (k === 'ok') return pin.length >= 4 ? fin(pin) : null;
+      if (k === 'b') pin = pin.slice(0, -1); else if (pin.length < 6) pin += k;
+      pintar();
+    };
+    const onClick = (ev) => { const b = ev.target.closest('[data-pin]'); if (b) tecla(b.dataset.pin); };
+    const fin = (v) => { document.removeEventListener('keydown', onKey, true); $('#modal').removeEventListener('click', onClick); cerrarModal(); resolve(v); };
+    document.addEventListener('keydown', onKey, true);
+    $('#modal').addEventListener('click', onClick);
+    pintar();
+  });
+}
+
+function pedirTexto(titulo, etiqueta, { monto = false, detalle = '' } = {}) {
+  return new Promise((resolve) => {
+    modal(`<h2>${esc(titulo)}</h2>${detalle ? `<p class="muted" style="margin:0">${detalle}</p>` : ''}
+      ${monto ? `<label class="field">Monto<input id="m-monto" type="number" min="0" step="0.5" inputmode="decimal"></label>` : ''}
+      <label class="field">${esc(etiqueta)}<input id="m-texto" type="text" maxlength="200"></label>
+      <div class="row"><button class="btn" id="m-no">Cancelar</button><button class="btn primary" id="m-si" style="flex-grow:1">Enviar</button></div>`);
+    const f = monto ? $('#m-monto') : $('#m-texto'); f.focus();
+    $('#m-no').onclick = () => { cerrarModal(); resolve(null); };
+    $('#m-si').onclick = () => {
+      const t = $('#m-texto').value.trim(); const m = monto ? Number($('#m-monto').value) : null;
+      if (!t || (monto && !(m > 0))) return toast(monto ? 'Escribe el monto y el motivo.' : 'Escribe el motivo.', true);
+      cerrarModal(); resolve({ texto: t, monto: m });
+    };
+  });
+}
+
+// ====== Conteo de dinero por denominación ======
+function htmlConteo(id) {
+  const fila = (d) => `<tr><th scope="row">${d.l}</th><td><input class="n" type="number" min="0" step="1" inputmode="numeric" value="0" data-den="${d.v}" aria-label="Piezas de ${d.l}"></td><td class="r" data-sub="${d.v}">$0</td></tr>`;
+  return `<div id="${id}" class="row" style="align-items:flex-start;gap:0">
+    <div style="flex:1 1 260px;min-width:0"><table class="t"><thead><tr><th scope="col" style="width:40%">Billete</th><th scope="col" style="width:30%">Piezas</th><th scope="col" class="r" style="width:30%">Subtotal</th></tr></thead>
+    <tbody>${DENOMS.filter((d) => d.b).map(fila).join('')}</tbody></table></div>
+    <div style="flex:1 1 260px;min-width:0"><table class="t"><thead><tr><th scope="col" style="width:40%">Moneda</th><th scope="col" style="width:30%">Piezas</th><th scope="col" class="r" style="width:30%">Subtotal</th></tr></thead>
+    <tbody>${DENOMS.filter((d) => !d.b).map(fila).join('')}</tbody></table></div></div>`;
+}
+function leerConteo(id) {
+  const out = {}; let total = 0;
+  document.querySelectorAll(`#${id} [data-den]`).forEach((i) => {
+    const n = Math.max(0, Math.floor(Number(i.value) || 0));
+    out[i.dataset.den] = n; total += n * Number(i.dataset.den);
+    const s = document.querySelector(`#${id} [data-sub="${i.dataset.den}"]`); if (s) s.textContent = mxn(n * Number(i.dataset.den));
+  });
+  return { conteo: out, total: Math.round(total * 100) / 100 };
+}
+
+// ====== Arranque / sesión ======
+function leerLlaveDeUrl() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  const k = h.get('llave');
+  if (k) { store.set('llave', k); S.llave = k; history.replaceState(null, '', location.pathname); toast('Dispositivo autorizado'); }
+}
+
+function salir(silencioso = false) {
+  const tok = S.sesion && S.sesion.token;
+  G.tarea = null; G.visible = false; S.ubicBloqueo = null; S.requiereUbic = false; pintarTarea();
+  S.sesion = null; S.estado = null; S.ticket = []; S.tablero = null; S.admin = null; store.del('sesion');
+  if (tok && !silencioso) api('pos_logout', { p_token: tok }).catch(() => {});
+  cerrarModal(); render();
+}
+
+async function entrar(pin) {
+  try {
+    const r = await api('pos_login', { p_llave: S.llave, p_pin: pin });
+    S.sesion = r; store.set('sesion', r); store.set('negocio_nombre', r.negocio.nombre); S.ultimaAccion = Date.now();
+    // En el celular, los dueños entran directo al tablero; en la computadora, a la caja
+    S.vista = r.usuario.es_cajero && !(r.usuario.es_dueno && esCel()) ? 'caja' : 'tablero';
+    await refrescar(true);
+    buscarTarea(true);
+    // Un dueño que entra mientras otra persona tiene el turno va directo al tablero
+    const t = S.estado && S.estado.turno;
+    if (r.usuario.es_dueno && t && !t.es_mio && t.estado === 'abierto') { S.vista = 'tablero'; render(); }
+  } catch (e) {
+    if (e.code === 'DISPOSITIVO_INVALIDO') { store.del('llave'); S.llave = null; }
+    S.pinError = true; showErr(e); render(); setTimeout(() => { S.pinError = false; }, 500);
+  }
+}
+
+async function refrescar(conProductos = false) {
+  if (!S.sesion) return render();
+  try {
+    S.estado = await api('pos_estado', { p_token: S.sesion.token });
+    if (conProductos || !S.productos.length) {
+      S.productos = await api('pos_productos', { p_token: S.sesion.token }); store.set('productos', S.productos);
+    }
+  } catch (e) { if (!(e instanceof SinRed)) showErr(e); }
+  render();
+}
+
+// ====== Cola sin internet (ventas) ======
+const cola = {
+  items: () => store.get('cola', []),
+  agregar(v) { const c = this.items(); c.push(v); store.set('cola', c); },
+  async enviar() {
+    if (!S.sesion) return;
+    let c = this.items(); if (!c.length) return;
+    const quedan = [];
+    for (const v of c) {
+      try { await api('pos_registrar_venta', { ...v, p_token: S.sesion.token }); }
+      catch (e) {
+        if (e instanceof SinRed) { quedan.push(v); continue; }
+        // error de negocio: se guarda para revisión, no se pierde
+        const rech = store.get('rechazadas', []); rech.push({ ...v, error: e.message }); store.set('rechazadas', rech);
+        toast('Una venta guardada sin internet no se pudo registrar: ' + e.message, true);
+      }
+    }
+    store.set('cola', quedan); render();
+  },
+};
+setInterval(() => cola.enviar(), 15000);
+window.addEventListener('online', () => cola.enviar());
+
+// ====== Bloqueo por inactividad ======
+['pointerdown', 'keydown'].forEach((ev) => document.addEventListener(ev, () => (S.ultimaAccion = Date.now()), true));
+setInterval(() => {
+  if (!S.sesion || !S.sesion.usuario.es_cajero || S.vista !== 'caja') return;
+  const min = Number(S.sesion.negocio?.config?.minutos_bloqueo || 5);
+  if (Date.now() - S.ultimaAccion > min * 60000 && !S.ticket.length) { salir(); toast('Caja bloqueada por inactividad'); }
+}, 20000);
+
+// Refresco periódico
+setInterval(() => {
+  if (!S.sesion) return;
+  if (S.vista === 'tablero') cargarTablero(); else if (S.vista === 'caja' && !$('#modal').innerHTML) refrescar();
+  else if (S.vista === 'inventario') conteoLigero();
+  else if (S.vista === 'tareas' && !$('#modal').innerHTML) cargarTareas();
+}, 10000);
+
+// ====== Vistas ======
+// ====== Iconos (trazo, heredan el color del texto) ======
+const IC = {
+  scan: '<path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8v8M10.5 8v8M14 8v8M17 8v8"/>',
+  envase: '<path d="M10 2h4M10.5 2v4.5L8 10v10a2 2 0 0 0 2 2h4a2 2 0 0 0 2-2V10l-2.5-3.5V2"/><path d="M8 14h8"/>',
+  retiro: '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/><path d="M6 10v4M18 10v4"/>',
+  cajon: '<path d="M3 9h18v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 9l2-5h14l2 5"/><path d="M9 14h6"/>',
+  recibo: '<path d="M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2z"/><path d="M9 8h6M9 12h6"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  swap: '<path d="M7 4L3 8l4 4"/><path d="M3 8h14"/><path d="M17 20l4-4-4-4"/><path d="M21 16H7"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  cash: '<rect x="2" y="6" width="20" height="12" rx="2"/><circle cx="12" cy="12" r="2.5"/>',
+  caja: '<path d="M3 10l2-6h14l2 6"/><path d="M4 10v10h16V10"/><path d="M9 20v-6h6v6"/>',
+  grafica: '<path d="M4 20V10M10 20V4M16 20v-8M22 20H2"/>',
+  ajustes: '<path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12M20 18h0"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="18" r="2"/>',
+  star: '<path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>',
+  reloj: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  caja2: '<path d="M21 8l-9-5-9 5v8l9 5 9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/>',
+  check: '<path d="M5 12l5 5L20 7"/>',
+};
+const ico = (n) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${IC[n] || ''}</svg>`;
+const iniciales = (n) => String(n || '?').trim().split(/\s+/).map((x) => x[0]).slice(0, 2).join('').toUpperCase();
+function navMovil() {
+  const u = S.sesion && S.sesion.usuario; if (!u) return '';
+  const it = [];
+  if (u.es_cajero) it.push(['caja', 'Caja', 'caja']);
+  it.push(['inventario', 'Inventario', 'caja2'], ['tareas', 'Tareas', 'check']);
+  if (u.es_dueno) it.push(['tablero', 'Tablero', 'grafica'], ['admin', 'Administrar', 'ajustes']);
+  if (it.length < 2) return '';
+  return `<nav class="nav-movil" aria-label="Secciones">${it.map(([v, l, i]) => `<button class="${S.vista === v ? 'on' : ''}" data-vista="${v}">${ico(i)}${l}</button>`).join('')}</nav>`;
+}
+
+function render() {
+  const app = $('#app');
+  if (!CFG.url.startsWith('http')) { app.innerHTML = `<div class="center"><div class="card pad" style="max-width:460px"><h1>Falta configurar</h1><p class="muted">Este archivo todavía no tiene la conexión a la base de datos.</p></div></div>`; return; }
+  document.body.classList.remove('con-nav');
+  setTimeout(pintarTarea, 0);
+  if (!S.llave) return (app.innerHTML = vistaSinLlave());
+  if (!S.sesion) return (app.innerHTML = vistaLogin());
+  if (S.ubicBloqueo) return (app.innerHTML = vistaFuera());
+  let html;
+  if (S.vista === 'tablero') html = vistaTablero();
+  else if (S.vista === 'admin') html = vistaAdmin();
+  else if (S.vista === 'cambio') html = vistaCambio();
+  else if (S.vista === 'inventario') html = vistaInventario();
+  else if (S.vista === 'entrada') html = vistaEntrada();
+  else if (S.vista === 'tareas') html = vistaTareas();
+  else html = vistaCaja();
+  const nav = S.vista === 'cambio' ? '' : navMovil();
+  document.body.classList.toggle('con-nav', !!nav);
+  app.innerHTML = html + nav;
+  const s = $('#buscar'); if (s && !$('#modal').innerHTML && window.innerWidth > 900) s.focus({ preventScroll: true });
+}
+
+function vistaSinLlave() {
+  return `<div class="center"><div class="card pad stack" style="max-width:480px;width:100%">
+    <h1>Dispositivo no autorizado</h1>
+    <p class="muted" style="margin:0">Para usar el punto de venta en este dispositivo, un dueño debe crear un enlace de acceso en <b>Administración › Dispositivos</b> y abrirlo aquí.</p>
+    <label class="field">O pega aquí el enlace o la llave<input id="llave-in" type="text" autocomplete="off"></label>
+    <button class="btn primary big" data-act="guardar-llave">Autorizar este dispositivo</button></div></div>`;
+}
+
+let pinLogin = '';
+function vistaLogin() {
+  const nombre = (S.estado && S.estado.negocio?.nombre) || store.get('negocio_nombre', '');
+  return `<div class="center"><div class="entrada-card">
+    <img class="logo-entrada" src="logo.png" alt="Lumeza, punto de venta" width="230" height="90">
+    <div class="franja" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+    ${nombre ? `<p style="margin:6px 0 0;font-weight:800;font-size:17px">${esc(nombre)}</p>` : ''}
+    <p class="muted" style="margin:0;font-weight:600">Escribe tu PIN</p>
+    <div class="pindots ${S.pinError ? 'error' : ''}">${[0, 1, 2, 3, 4, 5].slice(0, Math.max(4, pinLogin.length)).map((i) => `<i class="${i < pinLogin.length ? 'f' : ''}"></i>`).join('')}</div>
+    <div class="pinpad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map((d) => `<button data-lpin="${d}">${d}</button>`).join('')}
+      <button class="k2" data-lpin="b">Borrar</button><button data-lpin="0">0</button><button class="k2" data-lpin="ok" ${pinLogin.length < 4 ? 'disabled' : ''}>Entrar</button></div>
+    <p class="small muted" style="margin:4px 0 0;display:flex;align-items:center;justify-content:center;gap:7px;font-weight:700"><span class="dot ${S.online ? '' : 'off'}" id="net"></span>${S.online ? 'En línea' : 'Sin conexión'}</p>
+  </div></div>`;
+}
+
+function barraSuperior(extra = '') {
+  const u = S.sesion.usuario; const t = S.estado && S.estado.turno; const pend = cola.items().length;
+  const tabs = [];
+  if (u.es_cajero) tabs.push(['caja', 'Caja']);
+  tabs.push(['inventario', 'Inventario'], ['tareas', 'Tareas']);
+  if (u.es_dueno) tabs.push(['tablero', 'Tablero'], ['admin', 'Administración']);
+  return `<header class="top">
+    <div class="brand"><img src="logo.png" alt="Lumeza" height="38"><small class="hide-md">${esc(S.sesion.negocio?.nombre || '')}</small></div>
+    <div class="meta">
+      <span class="pill" id="net" title="${S.online ? 'En línea' : 'Sin conexión'}"><span class="dot ${S.online ? '' : 'off'}"></span><span class="hide-sm">${S.online ? 'En línea' : 'Sin conexión'}</span>${pend ? ` · <b>${pend} por enviar</b>` : ''}</span>
+      <button class="pill" data-act="cambiar-pin" title="Cambiar mi PIN" style="border:0;cursor:pointer"><span class="avatar">${esc(iniciales(u.nombre))}</span><b>${esc(u.nombre)}</b></button>
+      ${G.tarea ? `<button class="pill" data-act="tarea-abrir" style="border:0;cursor:pointer;background:var(--amarillo);color:var(--ink)">${ico('caja2')}<b>Conteo pendiente</b></button>` : ''}
+      ${t ? `<span class="pill hide-md">${ico('reloj')}Turno de <b>${esc(t.cajero)}</b> · ${hora(t.abierto_en)}</span>` : ''}
+    </div>
+    ${tabs.length > 1 ? `<div class="seg">${tabs.map(([v, l]) => `<button class="${S.vista === v ? 'on' : ''}" data-vista="${v}">${l}</button>`).join('')}</div>` : ''}
+    ${extra}
+    <button class="iconbtn" data-act="salir" aria-label="${u.es_cajero ? 'Bloquear caja' : 'Salir'}" title="${u.es_cajero ? 'Bloquear caja' : 'Salir'}">${ico('lock')}</button>
+  </header>`;
+}
+
+// ---------- Caja ----------
+function vistaCaja() {
+  const t = S.estado && S.estado.turno; const u = S.sesion.usuario;
+  if (!S.estado) return barraSuperior() + `<div class="empty">Cargando…</div>`;
+  if (!t) return barraSuperior() + vistaAbrirTurno();
+  if (t.estado === 'entregando') return barraSuperior() + vistaRecibir(t);
+  if (!t.es_mio) {
+    return barraSuperior() + `<div class="wrap"><div class="card pad stack" style="max-width:560px;margin:0 auto">
+      <span class="label">Caja ocupada</span>
+      <h1 style="font-size:26px">El turno está a nombre de ${esc(t.cajero)}</h1>
+      <p class="muted" style="margin:0;font-weight:600">Para vender, ${esc(t.cajero)} debe entrar con su PIN y hacer <b>Cambio de turno</b>. Así cada peso queda a nombre de quien lo cobró.</p>
+      ${u.es_dueno ? `<button class="btn dark" data-vista="tablero">Ver tablero</button>` : ''}
+      <button class="btn" data-act="salir">Cambiar de usuario</button></div></div>`;
+  }
+  const av = avisosSolicitudes();
+  const tot = totalTicket(); const hay = S.ticket.length > 0;
+  const piezas = S.ticket.filter((l) => l.tipo !== 'descuento').reduce((a, l) => a + l.cantidad, 0);
+  return barraSuperior(`<button class="btn" data-act="ir-cambio">${ico('swap')}<span class="hide-sm">Cambio de turno</span></button>`) + `<main class="caja">
+    <section class="display" aria-label="Total de la venta">
+      <div class="ult"><span class="label">Último agregado</span><b>${S.ultimo ? `${esc(S.ultimo.nombre)} · ${mxn(S.ultimo.precio)}` : '—'}</b></div>
+      <div class="tot"><span class="label">${tot < 0 ? 'A devolver' : 'Total'} · ${piezas} ${piezas === 1 ? 'artículo' : 'artículos'}</span><b class="${S.flash != null ? 'bump' : ''}">${mxn(Math.abs(tot))}</b></div>
+      <button class="cobrar" data-pagar="efectivo" ${hay ? '' : 'disabled'}>${ico('cash')}${tot < 0 ? 'Entregar efectivo' : 'Cobrar efectivo'}</button>
+    </section>
+    <div class="cuerpo">
+      <section class="izq">
+        <div class="search-wrap">${ico('scan')}<input id="buscar" class="search" type="text" placeholder="Escanea o busca un producto…" aria-label="Escanea o busca un producto" value="${esc(S.filtro)}" autocomplete="off"></div>
+        ${av ? `<div class="avisos">${av}</div>` : ''}
+        <div class="izq-scroll">
+          <div class="bloques" role="group" aria-label="Categorías">${bloquesCategorias()}</div>
+          <div class="grid-q" id="productos">${botonesProductos()}</div>
+        </div>
+        <div class="acciones">
+          <button class="accion" data-act="devolver-envase">${ico('envase')}Devolver envase</button>
+          <button class="accion" data-act="retiro">${ico('retiro')}Retiro o gasto</button>
+          <button class="accion" data-act="cajon">${ico('cajon')}Abrir cajón</button>
+          <button class="accion" data-act="mis-ventas">${ico('recibo')}Ventas del turno</button>
+        </div>
+      </section>
+      <aside class="ticket" aria-label="Venta actual">${panelTicket()}</aside>
+    </div>
+  </main>`;
+}
+
+function avisosSolicitudes() {
+  const s = (S.estado.solicitudes || []).filter((x) => ['pendiente', 'aprobada'].includes(x.estado) || (x.estado === 'rechazada' && Date.now() - new Date(x.creado_en) < 30 * 60000));
+  if (!s.length) return '';
+  const nombre = { cancelacion: 'Cancelación', descuento: 'Descuento', retiro: 'Retiro', gasto: 'Gasto' };
+  return s.map((x) => {
+    const que = `${nombre[x.tipo]} ${x.tipo === 'cancelacion' ? 'del ticket #' + x.datos.venta_id : 'de ' + mxn(x.datos.monto)}`;
+    if (x.estado === 'pendiente') return `<div class="alert aviso"><b>Esperando autorización: ${que}</b><span>${esc(x.motivo)}</span>
+      <div class="row" style="margin-top:8px"><button class="btn" data-act="autorizar-pin" data-id="${x.id}">Dueño presente: autorizar con PIN</button></div></div>`;
+    if (x.estado === 'aprobada') return `<div class="alert ok"><b>Autorizado: ${que}</b>${x.tipo === 'descuento' ? `<span>Se aplicará en la venta actual.</span>
+      <div class="row" style="margin-top:8px"><button class="btn" data-act="usar-descuento" data-id="${x.id}" data-monto="${x.datos.monto}" data-motivo="${esc(x.motivo)}">Aplicar al ticket</button></div>` : ''}</div>`;
+    return `<div class="alert urgente"><b>Rechazado: ${que}</b>${x.nota ? `<span>${esc(x.nota)}</span>` : ''}</div>`;
+  }).join('');
+}
+
+function categorias() { return [...new Set(S.productos.map((p) => p.categoria))]; }
+// Colores de bloque tomados del logo (texto en tinta en todos)
+const PALETA = ['#FDD308', '#FDA304', '#FD6D29', '#F9B4D7', '#FFE58A', '#FFCB80', '#FFB59A', '#FCD3E7'];
+function colorCat(c) { const i = categorias().indexOf(c); return PALETA[(i < 0 ? 0 : i) % PALETA.length]; }
+function tituloZona() {
+  return S.filtro ? `Resultados para “${S.filtro}”` : S.categoria === '__rapidos' ? 'Más vendidos' : S.categoria === '__todos' ? 'Todos los productos' : S.categoria;
+}
+function bloquesCategorias() {
+  const on = (v) => (S.categoria === v && !S.filtro ? 'on' : '');
+  const cuenta = (c) => S.productos.filter((p) => p.categoria === c).length;
+  const rapidos = S.productos.filter((p) => p.rapido).length;
+  return `<button class="blk ${on('__rapidos')}" data-cat="__rapidos" style="background:#fff">Frecuentes<span>${rapidos || '—'}</span></button>`
+    + categorias().map((c) => `<button class="blk ${on(c)}" data-cat="${esc(c)}" style="background:${colorCat(c)}">${esc(c)}<span>${cuenta(c)}</span></button>`).join('')
+    + `<button class="blk ${on('__todos')}" data-cat="__todos" style="background:var(--ink);color:#fff">Todo<span style="color:#fff">${S.productos.length}</span></button>`;
+}
+function productosFiltrados() {
+  const f = S.filtro.trim().toLowerCase();
+  if (f) return S.productos.filter((p) => p.nombre.toLowerCase().includes(f) || (p.codigo_barras || '').includes(f)).slice(0, 40);
+  if (S.categoria === '__rapidos') { const r = S.productos.filter((p) => p.rapido); return r.length ? r : S.productos.slice(0, 16); }
+  if (S.categoria === '__todos') return S.productos;
+  return S.productos.filter((p) => p.categoria === S.categoria);
+}
+function botonesProductos() {
+  const l = productosFiltrados();
+  if (!S.productos.length) return `<div class="empty card" style="grid-column:1/-1">Todavía no hay productos. Un dueño los carga en Administración › Productos.</div>`;
+  if (!l.length) return `<div class="empty" style="grid-column:1/-1">Sin resultados</div>`;
+  return l.map((p) => {
+    const n = S.ticket.filter((x) => x.producto_id === p.id && x.tipo === 'producto').reduce((a, x) => a + x.cantidad, 0);
+    const c = colorCat(p.categoria);
+    return `<button class="qb" data-add="${p.id}" style="${n ? `box-shadow:inset 0 0 0 3px ${c}` : ''}"><b>${esc(p.nombre)}</b>
+      <div class="pie"><span class="precio">${mxn(p.precio)}</span>${n ? `<em style="background:${c}">×${n}</em>` : ''}</div></button>`;
+  }).join('');
+}
+function totalTicket() {
+  return S.ticket.reduce((s, l) => s + (l.tipo === 'descuento' ? -l.monto : (l.tipo === 'devolucion_envase' ? -1 : 1) * l.precio * l.cantidad), 0);
+}
+function panelTicket() {
+  const tot = totalTicket(); const hay = S.ticket.length > 0;
+  const lineas = S.ticket.map((l, i) => {
+    if (l.tipo === 'descuento') return `<div class="linea"><div><div class="nom">Descuento autorizado</div><div class="sub">${esc(l.motivo)}</div></div><div class="imp">${mxn(-l.monto)}</div>
+      <div class="ctl"><span></span><button class="quitar" data-quitar="${i}">${ico('x')}Quitar</button></div></div>`;
+    const dev = l.tipo === 'devolucion_envase';
+    return `<div class="linea ${S.flash === i ? 'flash' : ''}"><div><div class="nom">${esc(l.nombre)}</div><div class="sub ${dev ? 'dev' : ''}">${dev ? 'Devolución de envase · ' : ''}${mxn(l.precio)} c/u</div></div>
+      <div class="imp">${mxn((dev ? -1 : 1) * l.precio * l.cantidad)}</div>
+      <div class="ctl"><span class="qty"><button data-menos="${i}" aria-label="Uno menos">−</button><b>${l.cantidad}</b><button data-mas="${i}" aria-label="Uno más">+</button></span>
+      <button class="quitar" data-quitar="${i}" aria-label="Quitar ${esc(l.nombre)}">${ico('x')}Quitar</button></div></div>`;
+  }).join('');
+  return `<div class="ticket-h"><h2>Ticket</h2>${hay ? `<button class="vaciar" data-act="vaciar">Vaciar</button>` : `<span class="small muted" style="font-weight:700">${esc(S.sesion.usuario.nombre)}</span>`}</div>
+    ${hay ? `<div class="lineas">${lineas}</div>` : `<div class="ticket-vacio"><div class="marco">${ico('scan')}</div><b style="color:var(--ink);font-size:16px">Listo para vender</b><span class="small">Escanea un código o toca un producto.</span></div>`}
+    <div class="ticket-f">
+      <div class="pagos"><button data-pagar="tarjeta" ${hay && tot > 0 ? '' : 'disabled'}>Tarjeta</button><button data-pagar="transferencia" ${hay && tot > 0 ? '' : 'disabled'}>Transferencia</button></div>
+      <div class="extras"><button data-act="pedir-cancelacion">Cancelar un ticket</button><button data-act="pedir-descuento">Pedir descuento</button></div>
+    </div>`;
+}
+
+function agregar(id, tipo = 'producto') {
+  const p = S.productos.find((x) => x.id === id); if (!p) return;
+  const l = S.ticket.find((x) => x.producto_id === id && x.tipo === tipo);
+  if (l) l.cantidad += 1; else S.ticket.push({ tipo, producto_id: id, nombre: p.nombre, precio: Number(p.precio), cantidad: 1 });
+  S.flash = S.ticket.findIndex((x) => x.producto_id === id && x.tipo === tipo);
+  S.ultimo = { nombre: p.nombre, precio: Number(p.precio) * (tipo === 'devolucion_envase' ? -1 : 1) };
+  S.filtro = ''; render(); S.flash = null;
+}
+
+async function pagar(metodo) {
+  const tot = Math.round(totalTicket() * 100) / 100;
+  if (metodo === 'efectivo' && tot > 0) {
+    const recibido = await pedirRecibido(tot); if (recibido == null) return;
+  }
+  const venta = {
+    p_client_uuid: uuid(), p_metodo: metodo, p_creado_cliente: new Date().toISOString(),
+    p_lineas: S.ticket.map((l) => (l.tipo === 'descuento' ? { tipo: 'descuento', solicitud_id: l.solicitud_id } : { tipo: l.tipo, producto_id: l.producto_id, cantidad: l.cantidad })),
+  };
+  try {
+    const r = await api('pos_registrar_venta', { ...venta, p_token: S.sesion.token });
+    toast(`Venta registrada · Ticket #${r.folio} · ${mxn(r.total)}`);
+  } catch (e) {
+    if (e instanceof SinRed && !venta.p_lineas.some((l) => l.tipo === 'descuento')) {
+      cola.agregar(venta); toast('Sin internet: la venta se guardó y se enviará sola.');
+    } else return showErr(e);
+  }
+  S.ticket = []; S.ultimo = null; refrescar();
+}
+
+function pedirRecibido(total) {
+  return new Promise((resolve) => {
+    const sug = [...new Set([total, Math.ceil(total / 50) * 50, Math.ceil(total / 100) * 100, Math.ceil(total / 200) * 200, 500, 1000].filter((v) => v >= total))].slice(0, 5);
+    modal(`<h2>Cobro en efectivo</h2><div class="row between"><span class="muted">Total</span><span class="disp" style="font-size:28px;font-weight:700">${mxn(total)}</span></div>
+      <label class="field">El cliente entrega<input id="rec" type="number" min="0" step="0.5" inputmode="decimal" value="${total}"></label>
+      <div class="chips">${sug.map((v) => `<button class="chip" data-sug="${v}">${mxn(v)}</button>`).join('')}</div>
+      <div class="row between"><span class="muted">Cambio</span><span id="cambio" class="disp" style="font-size:28px;font-weight:700">${mxn(0)}</span></div>
+      <div class="row"><button class="btn" id="rec-no">Regresar</button><button class="btn primary big" id="rec-si" style="flex-grow:1">Confirmar cobro</button></div>`);
+    const inp = $('#rec');
+    const upd = () => { const v = Number(inp.value) || 0; $('#cambio').textContent = mxn(Math.max(0, v - total)); $('#rec-si').disabled = v < total; };
+    inp.oninput = upd; inp.select(); upd();
+    $('#modal').querySelectorAll('[data-sug]').forEach((b) => (b.onclick = () => { inp.value = b.dataset.sug; upd(); }));
+    inp.onkeydown = (e) => { if (e.key === 'Enter' && !$('#rec-si').disabled) $('#rec-si').click(); };
+    $('#rec-no').onclick = () => { cerrarModal(); resolve(null); };
+    $('#rec-si').onclick = () => { cerrarModal(); resolve(Number(inp.value)); };
+  });
+}
+
+async function verVentasTurno(paraCancelar = false) {
+  try {
+    const v = await api('pos_ventas_turno', { p_token: S.sesion.token });
+    const filas = v.map((x) => `<tr><th scope="row">#${x.folio}</th><td>${hora(x.creado_en)}</td><td>${esc(x.metodo)}</td>
+      <td class="r">${x.estado === 'cancelada' ? `<s>${mxn(x.total)}</s>` : mxn(x.total)}</td>
+      <td class="r">${paraCancelar && x.estado === 'pagada' ? `<button class="btn danger" style="min-height:36px;padding:6px 10px" data-cancelar="${x.folio}">Cancelar</button>` : (x.estado === 'cancelada' ? '<span class="small muted">Cancelada</span>' : '')}</td></tr>
+      <tr><td colspan="5" class="small muted" style="padding-top:0">${x.lineas.map((l) => `${l.cantidad} × ${esc(l.descripcion)}`).join(' · ')}</td></tr>`).join('');
+    modal(`<h2>${paraCancelar ? '¿Qué ticket quieres cancelar?' : 'Ventas de tu turno'}</h2>
+      ${v.length ? `<table class="t"><thead><tr><th scope="col">Ticket</th><th scope="col">Hora</th><th scope="col">Pago</th><th scope="col" class="r">Total</th><th scope="col"><br></th></tr></thead><tbody>${filas}</tbody></table>` : '<div class="empty">Aún no hay ventas en este turno.</div>'}
+      <button class="btn" data-act="cerrar">Cerrar</button>`);
+  } catch (e) { showErr(e); }
+}
+
+async function solicitar(tipo, datos, motivo) {
+  try {
+    await api('pos_solicitar', { p_token: S.sesion.token, p_tipo: tipo, p_datos: datos, p_motivo: motivo });
+    toast('Solicitud enviada a los dueños'); await refrescar();
+  } catch (e) { showErr(e); }
+}
+
+// ---------- Abrir / cambio / recibir turno ----------
+function vistaAbrirTurno() {
+  return `<main class="wrap"><section class="card" style="flex:1 1 640px;max-width:900px;margin:0 auto;overflow:hidden">
+    <div class="pad" style="border-bottom:1px solid var(--line)"><h1 style="font-size:22px">Abrir turno: cuenta el fondo de caja</h1>
+    <p class="muted" style="margin:4px 0 0">Captura cuántas piezas hay de cada billete y moneda. Si no coincide con lo que se dejó en el último cierre, los dueños reciben un aviso.</p></div>
+    ${htmlConteo('c-abrir')}
+    <div class="pad row between" style="border-top:1px solid var(--line)"><div>Fondo: <b class="disp" style="font-size:24px" id="tot-c-abrir">$0.00</b></div>
+    <button class="btn primary big" data-act="abrir-turno">Abrir turno</button></div></section></main>`;
+}
+
+let CAMBIO = null; // {paso:1|2|3, tipo, resultado}
+function vistaCambio() {
+  const p = CAMBIO || { paso: 1, tipo: 'cambio' };
+  const pasos = ['Cuenta a ciegas', 'Resultado', p.tipo === 'cierre_dia' ? 'Listo' : 'Recibe el que entra'];
+  const steps = `<ol class="steps">${pasos.map((l, i) => `<li class="${i + 1 === p.paso ? 'on' : i + 1 < p.paso ? 'done' : ''}"><i>${i + 1}</i>${l}</li>`).join('')}</ol>`;
+  const head = `<header class="top"><div class="brand">${p.tipo === 'cierre_dia' ? 'Cierre del día' : 'Cambio de turno'}</div><div class="meta"><span>Entrega: <b>${esc(S.sesion.usuario.nombre)}</b></span></div>
+    ${p.paso === 1 ? `<button class="btn ghost-dark" data-act="cambio-salir">Regresar a la caja</button>` : ''}</header>`;
+  if (p.paso === 1) {
+    return head + steps + `<main class="wrap"><section class="card" style="flex:1 1 640px;max-width:900px;margin:0 auto;overflow:hidden">
+      <div class="pad stack" style="border-bottom:1px solid var(--line);gap:10px"><h1 style="font-size:22px">Cuenta todo el dinero de la caja</h1>
+      <p class="muted" style="margin:0">No se muestra cuánto debería haber. Cuenta con calma: después de enviar no se puede corregir.</p>
+      <div class="chips"><button class="chip ${p.tipo === 'cambio' ? 'on' : ''}" data-tipo-cierre="cambio">Cambio de turno (entra alguien)</button>
+      <button class="chip ${p.tipo === 'cierre_dia' ? 'on' : ''}" data-tipo-cierre="cierre_dia">Cierre del día</button></div></div>
+      ${htmlConteo('c-entrega')}
+      <div class="pad row between" style="border-top:1px solid var(--line)"><div>Contaste: <b class="disp" style="font-size:24px" id="tot-c-entrega">$0.00</b></div>
+      <button class="btn primary big" data-act="entregar">Enviar conteo y firmar</button></div></section></main>`;
+  }
+  const r = p.resultado; const d = Number(r.diferencia);
+  const caja = d === 0 ? `<div class="alert ok"><b class="disp" style="font-size:24px">Caja cuadrada</b><span>No hay diferencia.</span></div>`
+    : `<div class="alert ${d < 0 ? 'urgente' : 'aviso'}"><b class="disp" style="font-size:24px">${d < 0 ? 'Faltan ' + mxn(-d) : 'Sobran ' + mxn(d)}</b><span>Queda registrado a nombre de <b>${esc(S.sesion.usuario.nombre)}</b> y se avisa a los dueños.</span></div>`;
+  return head + steps + `<main class="wrap"><section class="card pad stack" style="flex:1 1 420px;max-width:560px;margin:0 auto">
+    <h1 style="font-size:22px">Resultado del turno</h1>
+    <div class="kv"><span class="muted">Fondo inicial</span><span class="r">${mxn(r.fondo_inicial)}</span>
+      <span class="muted">+ Ventas en efectivo</span><span class="r">${mxn(r.ventas_efectivo)}</span>
+      <span class="muted">− Retiros y gastos</span><span class="r">${mxn(r.retiros_gastos)}</span>
+      <b>Debería haber</b><b class="r">${mxn(r.esperado)}</b><b>Se contó</b><b class="r">${mxn(r.contado)}</b></div>
+    ${caja}
+    ${p.tipo === 'cierre_dia'
+      ? `<p class="muted" style="margin:0">El día quedó cerrado. Deja en la caja los ${mxn(r.contado)} contados: el siguiente turno los contará al abrir.</p><button class="btn dark big" data-act="cambio-fin">Terminar</button>`
+      : `<p class="muted" style="margin:0">Ahora quien entra cuenta junto contigo y confirma con su PIN que recibe <b>${mxn(r.contado)}</b>.</p><button class="btn dark big" data-act="recibir">Recibe: PIN de quien entra</button>`}
+  </section></main>`;
+}
+
+function vistaRecibir(t) {
+  return `<main class="wrap"><section class="card pad stack" style="max-width:560px;margin:0 auto">
+    <span class="label">Turno por recibir</span>
+    <h1 style="font-size:22px">${esc(t.cajero)} entregó la caja con ${mxn(t.efectivo_contado)}</h1>
+    <p class="muted" style="margin:0">Cuenten juntos el dinero. Si estás de acuerdo, confirma con tu PIN: desde ese momento el dinero queda a tu cargo.</p>
+    <button class="btn primary big" data-act="recibir">Recibir turno con mi PIN</button>
+    ${S.sesion.usuario.es_dueno ? `<button class="btn" data-vista="tablero">Ver tablero</button>` : ''}
+  </section></main>`;
+}
+
+async function recibirTurno() {
+  const pin = await pedirPin('Quien entra: escribe tu PIN', 'Confirmas que recibes el dinero contado.'); if (!pin) return;
+  try {
+    const r = await api('pos_recibir_turno', { p_token: S.sesion.token, p_pin_entrante: pin });
+    S.sesion = { token: r.token, usuario: r.usuario, negocio: r.negocio }; store.set('sesion', S.sesion);
+    CAMBIO = null; S.vista = 'caja'; S.ticket = [];
+    toast(`Turno recibido por ${r.usuario.nombre} con ${mxn(r.fondo)}`); await refrescar();
+  } catch (e) { showErr(e); }
+}
+
+// ---------- Tablero ----------
+async function cargarTablero() {
+  try { S.tablero = await api('pos_tablero', { p_token: S.sesion.token }); } catch (e) { if (!(e instanceof SinRed)) showErr(e); }
+  if (S.vista === 'tablero' && !$('#modal').innerHTML) render();
+}
+function vistaTablero() {
+  const T = S.tablero;
+  if (!T) { cargarTablero(); return barraSuperior() + `<div class="empty">Cargando tablero…</div>`; }
+  const t = T.turno;
+  const nombreTipo = { cancelacion: 'Cancelación', descuento: 'Descuento', retiro: 'Retiro', gasto: 'Gasto' };
+  const pend = T.pendientes.map((s) => `<div class="solic">
+      <div class="row" style="gap:8px"><span class="badge" style="background:var(--coral)">Por autorizar</span><span class="small muted" style="font-weight:700">${hora(s.creado_en)}</span></div>
+      <div class="stack" style="gap:2px"><b style="font-size:16px">${nombreTipo[s.tipo]} ${s.tipo === 'cancelacion' ? `del ticket #${s.datos.venta_id} · ${mxn(s.datos.total)}` : 'de ' + mxn(s.datos.monto)}</b>
+      <span class="small muted" style="font-weight:600">${esc(s.solicito)} · “${esc(s.motivo)}”</span></div>
+      ${s.puedo_aprobar ? `<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px"><button class="btn outline" data-resolver="${s.id}" data-ok="0">Rechazar</button><button class="btn dark" data-resolver="${s.id}" data-ok="1">Aprobar</button></div>`
+        : `<span class="small muted" style="font-weight:600">La pediste tú: la debe aprobar el otro dueño.</span>`}</div>`).join('');
+  const alertas = T.alertas.slice(0, 14).map((a) => `<div class="ev ${a.nivel}"><i></i><div class="stack" style="gap:2px"><b>${esc(a.titulo)}</b><span>${esc(a.detalle || '')}</span><span>${fechaHora(a.creado_en)}</span></div></div>`).join('');
+  const faltMes = T.diferencias_mes.reduce((a, d) => a + Number(d.faltante), 0);
+  const dif = T.diferencias_mes.map((d) => `<tr><th scope="row" style="font-weight:800">${esc(d.nombre)}</th><td class="r">${d.turnos}</td><td class="r" style="font-weight:800;color:${d.faltante > 0 ? 'var(--red)' : 'inherit'}">${mxn(d.faltante)}</td><td class="r">${mxn(d.sobrante)}</td></tr>`).join('');
+  const turnos = T.turnos_recientes.map((x) => `<tr><th scope="row" style="font-weight:800">${esc(x.cajero)}</th><td>${fechaHora(x.entregado_en)}</td><td>${x.tipo === 'cierre_dia' ? 'Cierre del día' : 'Pasó a ' + esc(x.recibio || '…')}</td><td class="r">${mxn(x.contado)}</td><td class="r" style="font-weight:800;color:${Number(x.diferencia) < 0 ? 'var(--red)' : Number(x.diferencia) > 0 ? 'var(--amber)' : 'var(--green)'}">${Number(x.diferencia) === 0 ? 'Cuadró' : mxnSigno(x.diferencia)}</td></tr>`).join('');
+  return barraSuperior() + `<main class="wrap">
+    <section class="sec stack">
+      <div class="hero">
+        ${t ? `<span class="label" style="color:var(--ink)">Efectivo esperado en caja</span>
+          <div class="big">${mxn(t.efectivo_esperado)}</div>
+          <span style="font-weight:700">${esc(t.cajero)} · desde ${hora(t.abierto_en)}${t.estado === 'entregando' ? ' · entregando turno' : ''}</span>
+          <div class="mini"><div>Fondo<b>${mxn(t.fondo_inicial)}</b></div><div>Efectivo<b>+${mxn(t.ventas_efectivo)}</b></div><div>Retiros<b>−${mxn(t.retiros_gastos)}</b></div></div>`
+        : `<span class="label" style="color:var(--ink)">Caja</span><div class="big" style="font-size:38px">Cerrada</div><span style="font-weight:700">El siguiente turno contará el fondo al abrir.</span>`}
+      </div>
+      ${pend ? `<div class="stack" style="gap:10px">${pend}</div>` : ''}
+      <div class="tiles">
+        <div class="tile"><span class="small muted">Ventas de hoy</span><span class="v">${mxn(T.hoy.total)}</span><span class="small muted">${T.hoy.tickets} tickets</span></div>
+        <div class="tile"><span class="small muted">En efectivo</span><span class="v">${mxn(T.hoy.efectivo)}</span></div>
+        <div class="tile"><span class="small muted">Tarjeta y transferencia</span><span class="v">${mxn(Number(T.hoy.tarjeta) + Number(T.hoy.transferencia))}</span></div>
+        <div class="tile" style="background:var(--rosa)"><span class="small">Faltante del mes</span><span class="v">${faltMes ? '−' + mxn(faltMes) : mxn(0)}</span><span class="small">${T.hoy.canceladas} ${Number(T.hoy.canceladas) === 1 ? 'cancelación' : 'cancelaciones'} hoy</span></div>
+      </div>
+      <div class="stack" style="gap:8px"><span class="label">Diferencias de caja del mes</span>
+        <div class="card" style="overflow-x:auto">${dif ? `<table class="t"><thead><tr><th scope="col" style="width:40%">Persona</th><th scope="col" class="r" style="width:16%">Turnos</th><th scope="col" class="r" style="width:22%">Faltante</th><th scope="col" class="r" style="width:22%">Sobrante</th></tr></thead><tbody>${dif}</tbody></table>` : '<div class="empty">Sin turnos entregados este mes.</div>'}</div></div>
+      <div class="stack" style="gap:8px"><span class="label">Últimos turnos</span>
+        <div class="card" style="overflow-x:auto">${turnos ? `<table class="t" style="min-width:560px"><thead><tr><th scope="col" style="width:20%">Cajero</th><th scope="col" style="width:22%">Entregó</th><th scope="col" style="width:24%">Tipo</th><th scope="col" class="r" style="width:17%">Contado</th><th scope="col" class="r" style="width:17%">Resultado</th></tr></thead><tbody>${turnos}</tbody></table>` : '<div class="empty">Todavía no hay turnos entregados.</div>'}</div></div>
+    </section>
+    <aside class="side stack">
+      <div class="card pad stack" style="gap:4px"><div class="row between"><span class="label">Actividad</span><span class="small muted" style="font-weight:700">Actualizado ${hora(T.actualizado)}</span></div>
+        <div class="timeline">${alertas || '<div class="empty">Sin alertas.</div>'}</div></div>
+      ${T.top_hoy.length ? `<div class="card pad stack" style="gap:4px"><span class="label">Más vendidos hoy</span>${T.top_hoy.map((x, i) => `<div class="row between" style="padding:9px 0;${i ? 'border-top:1px solid var(--line)' : ''}"><span style="font-weight:700">${esc(x.nombre)}</span><span class="muted" style="font-weight:700">${Number(x.cantidad)} · ${mxn(x.importe)}</span></div>`).join('')}</div>` : ''}
+    </aside></main>`;
+}
+
+
+
+// ---------- Conteo diario guiado (pantalla completa) ----------
+const G = { tarea: null, visible: false, hechas: 0, msg: '', enviando: false, codigo: null, fase: null, faltan: 0 };
+const esCel = () => window.matchMedia('(max-width: 760px)').matches;
+function saludo() { const h = new Date().getHours(); return h < 12 ? 'Buen día' : h < 19 ? 'Buenas tardes' : 'Buenas noches'; }
+async function buscarTarea(mostrar) {
+  if (!S.sesion || !S.sesion.usuario.es_cajero) return;
+  const antes = G.tarea && G.tarea.id;
+  try {
+    const r = await api('pos_conteo_tarea', { p_token: S.sesion.token });
+    G.tarea = r.tarea; G.hechas = r.hechas_hoy; G.fase = r.fase; G.faltan = r.faltan;
+  } catch { return; }
+  const nueva = G.tarea && G.tarea.id !== antes;
+  if (nueva) G.codigo = null;
+  // 'auto': se muestra sola en el celular cuando llega la hora del conteo, si no hay una venta en curso
+  if (mostrar === true || (mostrar === 'auto' && nueva && esCel() && !S.ticket.length && !$('#modal').innerHTML)) G.visible = !!G.tarea;
+  if (!G.tarea) G.visible = false;
+  render();
+}
+// Paso 1: escanear el código para confirmar que tiene el producto en la mano. Paso 2: poner cuántas hay.
+function pintarTarea() {
+  let el = $('#tarea-fs');
+  if (!el) { el = document.createElement('div'); el.id = 'tarea-fs'; document.body.appendChild(el); }
+  const clave = !G.visible || !S.sesion || S.ubicBloqueo ? '' : [G.tarea && G.tarea.id, G.tarea && G.tarea.reconteo, G.enviando, G.hechas, G.codigo, G.fase].join('|');
+  if (el.dataset.clave === clave && (clave === '' || el.innerHTML)) return;
+  el.dataset.clave = clave;
+  if (!clave) { el.innerHTML = ''; return; }
+  const u = S.sesion.usuario; const t = G.tarea; const nom = esc(u.nombre.split(' ')[0]);
+  if (!t) {
+    const fin = G.fase === 'terminado';
+    el.innerHTML = `<div class="tfs" style="background:var(--green-bg)"><div class="tfs-in">
+      <div style="margin:0 auto;width:84px;height:84px;border-radius:26px;background:#fff;display:grid;place-items:center;color:var(--green)"><svg viewBox="0 0 24 24" width="48" height="48" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12l5 5L20 7"/></svg></div>
+      <div class="tfs-saludo">¡Gracias, ${nom}!</div>
+      <div class="tfs-prod" style="font-size:clamp(30px,8vw,56px)">${fin ? 'Terminaste el conteo de hoy' : 'Por ahora no hay más conteos'}</div>
+      <p class="tfs-sub">Hoy contaste ${G.hechas} ${G.hechas === 1 ? 'producto' : 'productos'}.${fin ? ' Mañana te toca otra lista.' : ''}</p>
+      <button class="btn dark big block" data-act="tarea-cerrar">Seguir</button></div></div>`;
+    return;
+  }
+  const p = t.producto;
+  const escanear = p.tiene_codigo && G.codigo === null;
+  el.innerHTML = `<div class="tfs ${t.reconteo ? 'rec' : ''}" role="dialog" aria-modal="true" aria-label="Conteo de inventario"><div class="tfs-in">
+    <div class="tfs-saludo">${t.reconteo ? 'Cuéntalo otra vez, con calma' : `${saludo()}, ${nom}`}</div>
+    <div class="tfs-lbl">${t.reconteo ? 'Revisa bien todo el anaquel, el refri y la bodega' : escanear ? 'Busca y escanea' : 'Necesitas contar'}</div>
+    <div class="tfs-prod">${esc(p.nombre)}</div>
+    <p class="tfs-sub">${esc(p.categoria)}${G.faltan ? ` · te faltan ${G.faltan} ${G.faltan === 1 ? 'producto' : 'productos'} hoy` : ''}</p>
+    ${escanear ? `
+      <button class="btn dark big block" data-act="tarea-escanear" style="height:84px;font-size:22px;gap:12px">${ico('scan')} Escanear código</button>
+      <p class="tfs-sub" style="margin-top:-4px">Toma el producto, apunta la cámara al código de barras.</p>
+      <button class="tfs-luego" data-act="tarea-sin-codigo">No tiene código o no lo lee</button>`
+    : `${G.codigo ? `<p class="tfs-sub" style="color:var(--green);opacity:1">✓ Producto confirmado</p>` : ''}
+      <div class="tfs-qty">
+        <button data-act="tarea-menos" aria-label="Uno menos">−</button>
+        <input id="tarea-n" type="number" inputmode="numeric" min="0" step="1" placeholder="0" aria-label="Piezas contadas" autocomplete="off">
+        <button data-act="tarea-mas" aria-label="Uno más">+</button>
+      </div>
+      <p class="tfs-sub" style="margin-top:-4px">Piezas sueltas, en total. Si no hay ninguna, pon 0. Una vez que das Listo ya no se puede cambiar.</p>
+      <button class="btn dark big block" id="tarea-ok" data-act="tarea-listo" ${G.enviando ? 'disabled' : ''}>${G.enviando ? 'Guardando…' : 'Listo'}</button>`}
+    ${t.reconteo ? '' : `<button class="tfs-luego" data-act="tarea-cerrar">Ahora no</button>`}
+  </div></div>`;
+  setTimeout(() => { const i = $('#tarea-n'); if (i && !esCel()) i.focus(); }, 50);
+}
+async function tareaEscanear() {
+  const prod = S.productos.find((x) => x.id === G.tarea.producto.id);
+  const leido = await escanear('Escanea: ' + G.tarea.producto.nombre);
+  if (!leido) return;
+  const norm = (c) => String(c || '').trim().replace(/^0+/, '');
+  if (prod && prod.codigo_barras && norm(prod.codigo_barras) !== norm(leido)) {
+    const otro = S.productos.find((x) => x.codigo_barras && norm(x.codigo_barras) === norm(leido));
+    toast(otro ? `Ese es "${otro.nombre}". Busca ${G.tarea.producto.nombre}.` : 'Ese código no es de este producto. Escanea el correcto.', true);
+    return;
+  }
+  G.codigo = leido; pintarTarea();
+}
+async function tareaListo() {
+  const i = $('#tarea-n'); const v = i ? i.value.trim() : '';
+  if (v === '' || !/^\d+(\.\d+)?$/.test(v)) { toast('Escribe cuántas piezas contaste (0 si no hay).', true); if (i) i.focus(); return; }
+  if (G.enviando) return; G.enviando = true; pintarTarea();
+  try {
+    const r = await api('pos_conteo_tarea_registrar', { p_token: S.sesion.token, p_tarea: G.tarea.id, p_cantidad: Number(v), p_codigo: G.codigo || null });
+    G.enviando = false;
+    if (r.reconteo) { G.tarea = { ...G.tarea, reconteo: true }; G.hechas = r.hechas_hoy; pintarTarea(); return; }
+    G.codigo = null; G.fase = r.fase; G.faltan = r.faltan;
+    if (!r.tarea) { G.tarea = null; G.hechas = r.hechas_hoy; G.visible = true; return render(); }
+    G.tarea = r.tarea; G.hechas = r.hechas_hoy;
+    toast('¡Listo! Sigue el siguiente.');
+    render();
+  } catch (e) {
+    G.enviando = false; pintarTarea();
+    if (e instanceof SinRed) return toast('Sin internet: el conteo no se guardó. Intenta de nuevo en un momento.', true);
+    if (e.code === 'CODIGO') { G.codigo = null; pintarTarea(); }
+    showErr(e); if (e.code === 'TAREA') buscarTarea(true);
+  }
+}
+
+// ---------- Cámara: lector de código de barras y fotos ----------
+let libEscaner = null;
+function cargarEscaner() {
+  if (window.Html5Qrcode) return Promise.resolve();
+  if (!libEscaner) libEscaner = new Promise((ok, mal) => { const sc = document.createElement('script'); sc.src = 'escaner.js'; sc.onload = ok; sc.onerror = () => { libEscaner = null; mal(new Error('No se pudo cargar el lector')); }; document.head.appendChild(sc); });
+  return libEscaner;
+}
+function escanear(titulo) {
+  return new Promise(async (resolve) => {
+    const caja = document.createElement('div');
+    caja.className = 'esc-fs';
+    caja.innerHTML = `<div class="esc-top"><b>${esc(titulo)}</b><button class="btn" id="esc-x">Cancelar</button></div>
+      <div id="esc-lector"></div><p class="esc-ayuda">Acerca el código de barras al recuadro. Se lee solo.</p>`;
+    document.body.appendChild(caja);
+    let lector = null; let listo = false;
+    const fin = async (v) => { if (listo) return; listo = true; try { if (lector) { await lector.stop(); lector.clear(); } } catch {} caja.remove(); resolve(v); };
+    $('#esc-x').onclick = () => fin(null);
+    try {
+      await cargarEscaner();
+      const F = window.Html5QrcodeSupportedFormats;
+      lector = new window.Html5Qrcode('esc-lector', { verbose: false, formatsToSupport: [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128, F.CODE_39, F.ITF], experimentalFeatures: { useBarCodeDetectorIfSupported: true } });
+      await lector.start({ facingMode: 'environment' }, { fps: 12, qrbox: (w, h) => ({ width: Math.min(w * 0.85, 340), height: Math.min(h * 0.45, 170) }) },
+        (txt) => { if (navigator.vibrate) navigator.vibrate(60); fin(txt); }, () => {});
+    } catch (e) {
+      toast('No se pudo abrir la cámara. Dale permiso de cámara a este sitio en el navegador.', true); fin(null);
+    }
+  });
+}
+// Toma una foto con la cámara y la reduce para que pese poco
+function tomarFoto() {
+  return new Promise((resolve) => {
+    const inp = document.createElement('input'); inp.type = 'file'; inp.accept = 'image/*'; inp.setAttribute('capture', 'environment');
+    inp.onchange = () => {
+      const f = inp.files && inp.files[0]; if (!f) return resolve(null);
+      const img = new Image(); const url = URL.createObjectURL(f);
+      img.onload = () => {
+        const max = 1280; const k = Math.min(1, max / Math.max(img.width, img.height));
+        const cv = document.createElement('canvas'); cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
+        cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height); URL.revokeObjectURL(url);
+        let q = 0.7; let d = cv.toDataURL('image/jpeg', q);
+        while (d.length > 600000 && q > 0.3) { q -= 0.1; d = cv.toDataURL('image/jpeg', q); }
+        resolve(d);
+      };
+      img.onerror = () => resolve(null); img.src = url;
+    };
+    inp.click();
+  });
+}
+function verFoto(src, titulo = 'Foto') {
+  modal(`<h2>${esc(titulo)}</h2><img src="${src}" alt="${esc(titulo)}" style="width:100%;border-radius:14px;max-height:70vh;object-fit:contain;background:#000"><button class="btn block" data-act="cerrar">Cerrar</button>`);
+}
+
+
+// ---------- Entradas de mercancía ----------
+const EN = { lineas: [], proveedor: '', foto: null, enviando: false };
+function panelEntradas() {
+  const L = CT.entradas || []; const u = S.sesion.usuario;
+  const pend = L.filter((e) => e.pendiente);
+  const est = (e) => e.estado === 'pendiente' ? '<span class="badge" style="background:var(--amber-bg);color:var(--amber)">Por aprobar</span>'
+    : e.estado === 'aprobada' ? '<span class="badge" style="background:var(--green-bg);color:var(--green)">Aprobada</span>' : '<span class="badge" style="background:var(--red-bg);color:var(--red)">Rechazada</span>';
+  const fila = (e) => `<div class="lista-item"><div class="check ${e.estado === 'aprobada' ? 'ok' : e.estado === 'rechazada' ? 'mal' : ''}">${ico('caja2')}</div>
+      <div style="min-width:0"><b>${esc(e.proveedor || 'Sin proveedor')}</b> ${est(e)}
+        <div class="small muted" style="font-weight:600">${esc(e.por)} · ${fechaHora(e.creado_en)} · ${(e.lineas || []).length} productos, ${(e.lineas || []).reduce((a, l) => a + Number(l.cantidad), 0)} piezas${e.nota_revision ? ' · “' + esc(e.nota_revision) + '”' : ''}</div></div>
+      ${u.es_dueno && e.pendiente ? `<button class="btn primary" data-entrada="${e.id}">Revisar</button>` : `<button class="btn" data-entrada="${e.id}">Ver</button>`}</div>`;
+  return `<div class="card stack" style="gap:0;overflow:hidden"><div class="pad row between" style="padding-bottom:10px"><div><b style="font-size:18px">Entradas de mercancía</b>
+      <div class="small muted" style="font-weight:600">${u.es_dueno ? (pend.length ? `${pend.length} por aprobar. El inventario sube hasta que la apruebas.` : 'Nada por aprobar.') : 'Lo que llega del proveedor. Sube al inventario cuando un dueño lo aprueba.'}</div></div>
+      <button class="btn sol" data-act="entrada-nueva">Registrar</button></div>
+    ${L.slice(0, 8).map(fila).join('')}</div>`;
+}
+function vistaEntrada() {
+  const filas = EN.lineas.map((l, i) => `<div class="lista-item" style="grid-template-columns:minmax(0,1fr) auto auto">
+      <div style="min-width:0"><b>${esc(l.nombre)}</b></div>
+      <div class="qty"><button data-enmenos="${i}" aria-label="Uno menos">−</button>
+        <input data-encant="${i}" type="number" inputmode="numeric" min="1" value="${l.cantidad}" style="width:62px;height:40px;border:0;background:#fff;border-radius:9px;text-align:center;font-weight:800;font-size:18px" aria-label="Cantidad de ${esc(l.nombre)}">
+        <button data-enmas="${i}" aria-label="Uno más">+</button></div>
+      <button class="iconbtn" data-enquitar="${i}" aria-label="Quitar ${esc(l.nombre)}">×</button></div>`).join('');
+  return barraSuperior() + `<main class="wrap"><section class="stack" style="flex:1 1 100%;min-width:0;max-width:720px;margin:0 auto">
+    <div class="row between"><h1 style="font-size:24px">Entrada de mercancía</h1><button class="btn" data-act="entrada-salir">Cancelar</button></div>
+    <label class="field">Proveedor<input id="en-prov" type="text" list="en-provs" placeholder="Ej. Grupo Modelo, Sabritas" value="${esc(EN.proveedor)}" maxlength="60"></label>
+    <datalist id="en-provs"><option value="Grupo Modelo"><option value="Sabritas"><option value="Coca-Cola"><option value="Bimbo"><option value="Barcel"></datalist>
+    <div class="row" style="gap:8px"><button class="btn dark big" data-act="entrada-escanear" style="flex:1;gap:10px">${ico('scan')} Escanear producto</button></div>
+    <div class="search-wrap">${ico('scan')}<input id="en-buscar" class="search" type="text" placeholder="…o búscalo por nombre" autocomplete="off"></div>
+    <div id="en-sug" class="card" style="overflow:hidden;display:none"></div>
+    <div class="card" style="overflow:hidden">${filas || '<div class="empty">Escanea cada producto que llegó y pon cuántas piezas.</div>'}</div>
+    <div class="card pad stack"><b>Foto del ticket o remisión</b>
+      ${EN.foto ? `<img src="${EN.foto}" alt="Foto del ticket" style="width:100%;max-height:260px;object-fit:contain;border-radius:12px;background:var(--soft)">` : ''}
+      <button class="btn" data-act="entrada-foto">${EN.foto ? 'Tomar otra foto' : 'Tomar foto del ticket'}</button></div>
+    <button class="btn sol big block" data-act="entrada-enviar" ${EN.enviando ? 'disabled' : ''}>${EN.enviando ? 'Enviando…' : 'Enviar para aprobación'}</button>
+    <p class="small muted" style="margin:0;text-align:center;font-weight:600">Las piezas suben al inventario cuando un dueño la revisa y aprueba.</p>
+  </section></main>`;
+}
+function enAgregar(p) {
+  const l = EN.lineas.find((x) => x.producto_id === p.id);
+  if (l) l.cantidad += 1; else EN.lineas.unshift({ producto_id: p.id, nombre: p.nombre, cantidad: 1 });
+  toast(`${p.nombre} agregado`); render();
+}
+async function verEntrada(id) {
+  const e = (CT.entradas || []).find((x) => x.id === id); if (!e) return;
+  const u = S.sesion.usuario; const revisar = u.es_dueno && e.pendiente;
+  const filas = e.lineas.map((l) => `<tr><th scope="row" style="font-weight:600">${esc(l.nombre)}</th>
+      <td class="r">${revisar ? `<input data-encorr="${l.producto_id}" type="number" min="0" value="${Number(l.cantidad)}" style="width:76px;height:38px;border:1px solid var(--line2);border-radius:9px;text-align:center;font-weight:800">` : Number(l.cantidad)}</td></tr>`).join('');
+  modal(`<h2>${esc(e.proveedor || 'Entrada de mercancía')}</h2>
+    <p class="muted" style="margin:0;font-weight:600">${esc(e.por)} · ${fechaHora(e.creado_en)}${e.revisado_por ? ` · revisó ${esc(e.revisado_por)}` : ''}</p>
+    <div id="en-fotobox">${e.con_foto ? '<div class="empty">Cargando foto…</div>' : '<div class="alert aviso"><b>Sin foto del ticket</b></div>'}</div>
+    <table class="t"><thead><tr><th scope="col">Producto</th><th scope="col" class="r">Piezas</th></tr></thead><tbody>${filas}</tbody></table>
+    ${revisar ? `<p class="small muted" style="margin:0">Si algo no coincide con el ticket, corrige la cantidad antes de aprobar (0 lo quita).</p>
+      <label class="field">Nota (opcional)<input id="en-nota" type="text" maxlength="120"></label>
+      <div class="row"><button class="btn danger" id="en-rech">Rechazar</button><button class="btn primary" id="en-apr" style="flex-grow:1">Aprobar y sumar al inventario</button></div>`
+      : '<button class="btn block" data-act="cerrar">Cerrar</button>'}`);
+  if (e.con_foto) api('pos_entrada_foto', { p_token: S.sesion.token, p_id: e.id }).then((r) => { const b = $('#en-fotobox'); if (b && r.foto) b.innerHTML = `<img src="${r.foto}" alt="Ticket" data-verfoto="1" style="width:100%;max-height:300px;object-fit:contain;border-radius:12px;background:var(--soft);cursor:zoom-in">`; }).catch(() => {});
+  if (!revisar) return;
+  const resolver = async (aprobar) => {
+    let corr = null;
+    if (aprobar) {
+      for (const inp of document.querySelectorAll('[data-encorr]')) {
+        const l = e.lineas.find((x) => x.producto_id === inp.dataset.encorr);
+        if (Number(inp.value) !== Number(l.cantidad)) { corr = corr || {}; corr[inp.dataset.encorr] = Number(inp.value) || 0; }
+      }
+    }
+    const nota = $('#en-nota').value.trim() || null;
+    if (!aprobar && !nota) return toast('Escribe por qué la rechazas (la verá el empleado).', true);
+    try { const r = await api('pos_entrada_resolver', { p_token: S.sesion.token, p_id: e.id, p_aprobar: aprobar, p_nota: nota, p_lineas: corr });
+      cerrarModal(); toast(aprobar ? `Aprobada: +${r.piezas} piezas al inventario` : 'Entrada rechazada'); CT.data = null; render(); } catch (x) { showErr(x); }
+  };
+  $('#en-apr').onclick = () => resolver(true); $('#en-rech').onclick = () => resolver(false);
+}
+
+// ---------- Tareas del trabajador ----------
+const TA = { hoy: null, admin: null, cargando: false };
+const DIAS = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
+async function cargarTareas() {
+  if (TA.cargando) return; TA.cargando = true;
+  try {
+    TA.hoy = await api('pos_tareas_hoy', { p_token: S.sesion.token });
+    if (S.sesion.usuario.es_dueno) TA.admin = await api('pos_tareas_admin', { p_token: S.sesion.token });
+  } catch (e) { if (!(e instanceof SinRed)) showErr(e); }
+  TA.cargando = false; if (S.vista === 'tareas') render();
+}
+function vistaTareas() {
+  const u = S.sesion.usuario;
+  if (!TA.hoy) { cargarTareas(); return barraSuperior() + '<div class="empty">Cargando…</div>'; }
+  const T = TA.hoy.tareas; const hechas = T.filter((t) => t.hecha).length;
+  const fila = (t) => `<div class="lista-item"><div class="check ${t.hecha ? 'ok' : t.atrasada ? 'mal' : ''}">${t.hecha ? '✓' : t.hora ? esc(t.hora) : '·'}</div>
+      <div style="min-width:0"><b style="${t.hecha ? 'text-decoration:line-through;opacity:.6' : ''}">${esc(t.titulo)}</b>
+        <div class="small ${t.atrasada ? '' : 'muted'}" style="font-weight:600;${t.atrasada ? 'color:var(--red)' : ''}">${t.hecha ? `Hecha por ${esc(t.hecha_por)} a las ${hora(t.hecha_en)}` : t.atrasada ? `Atrasada: era antes de las ${esc(t.hora)}` : t.hora ? `Antes de las ${esc(t.hora)}` : 'Durante el día'}${t.detalle ? ' · ' + esc(t.detalle) : ''}</div></div>
+      ${t.hecha ? '' : `<button class="btn ${t.atrasada ? 'sol' : 'primary'}" data-tmarcar="${t.id}">${t.requiere_foto ? ico('scan') + ' Foto y listo' : 'Listo'}</button>`}</div>`;
+  const semana = TA.hoy.semana.map((d) => `<div class="row between" style="padding:10px 0;border-top:1px solid var(--line);align-items:flex-start"><b style="min-width:90px">${DIAS[new Date(d.dia + 'T12:00').getDay()]} ${Number(d.dia.slice(8))}</b><span class="small" style="font-weight:600;text-align:right">${d.tareas.length ? d.tareas.map(esc).join(' · ') : '<span class="muted">Sin tareas</span>'}</span></div>`).join('');
+  return barraSuperior() + `<main class="wrap"><section class="stack" style="flex:1 1 100%;min-width:0;max-width:760px;margin:0 auto">
+    <div class="hero" style="background:var(--rosa)"><span class="label" style="color:var(--ink)">Tareas de hoy</span>
+      <div class="big" style="font-size:36px">${T.length ? `${hechas} de ${T.length}` : 'Sin tareas hoy'}</div>
+      <span style="font-weight:700">${T.length && hechas === T.length ? '¡Todo listo por hoy!' : 'Márcalas cuando las termines. Las que piden foto necesitan una foto de cómo quedó. No se pueden desmarcar.'}</span></div>
+    ${T.length ? `<div class="card" style="overflow:hidden">${T.map(fila).join('')}</div>` : ''}
+    ${u.es_dueno ? panelTareasDueno() : ''}
+    <div class="card pad stack" style="gap:0"><span class="label" style="padding-bottom:6px">Próximos días</span>${semana}</div>
+  </section></main>`;
+}
+function panelTareasDueno() {
+  const A = TA.admin; if (!A) return '';
+  const dias = []; for (let i = 6; i >= 0; i--) { const d = new Date(A.hoy + 'T12:00'); d.setDate(d.getDate() - i); dias.push(d.toISOString().slice(0, 10)); }
+  const H = {}; for (const h of A.historial) H[h.tarea_id + h.dia] = h;
+  const activas = A.tareas.filter((t) => t.activo);
+  const grid = activas.map((t) => `<div style="min-width:0;font-weight:700;font-size:13.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(t.titulo)}</div>` + dias.map((d) => {
+      const h = H[t.id + d]; if (!h || !h.toca) return '<div class="c no">·</div>';
+      if (h.hecha) return `<button class="c ${h.a_tiempo ? 'ok' : 'tarde'}" ${h.con_foto ? `data-tfoto="${h.id}"` : ''} title="${esc(h.por)} ${hora(h.en)}">${h.a_tiempo ? '✓' : '⏱'}</button>`;
+      return d === A.hoy ? '<div class="c hoy">…</div>' : '<div class="c mal">✗</div>';
+    }).join('')).join('');
+  const lista = A.tareas.map((t) => `<div class="lista-item" style="${t.activo ? '' : 'opacity:.5'}"><div class="check">${t.hora ? esc(t.hora) : '·'}</div>
+      <div style="min-width:0"><b>${esc(t.titulo)}</b><div class="small muted" style="font-weight:600">${t.dias.length === 7 ? 'Diario' : t.dias.slice().sort((a, b) => ((a + 6) % 7) - ((b + 6) % 7)).map((d) => DIAS[d]).join(', ')}${t.asignado ? ' · ' + esc(t.asignado) : ''}${t.requiere_foto ? ' · con foto' : ''}${t.activo ? '' : ' · desactivada'}</div></div>
+      <button class="btn" data-teditar="${t.id}">Editar</button></div>`).join('');
+  return `<div class="card pad stack"><div class="row between"><span class="label">Cumplimiento, últimos 7 días</span><span class="small muted" style="font-weight:700">✓ a tiempo · ⏱ tarde · ✗ no se hizo</span></div>
+      ${activas.length ? `<div style="overflow-x:auto"><div class="grid-sem" style="grid-template-columns:minmax(110px,1.6fr) repeat(7,minmax(34px,1fr));min-width:420px">
+        <div></div>${dias.map((d) => `<div class="small muted" style="text-align:center;font-weight:800">${DIAS[new Date(d + 'T12:00').getDay()]}<br>${Number(d.slice(8))}</div>`).join('')}${grid}</div></div>` : '<p class="muted" style="margin:0">Todavía no hay tareas.</p>'}
+      <p class="small muted" style="margin:0;font-weight:600">Toca una ✓ para ver la foto.</p></div>
+    <div class="card" style="overflow:hidden"><div class="pad row between" style="padding-bottom:10px"><b style="font-size:18px">Lista de tareas</b><button class="btn sol" data-act="tarea-nueva">Nueva tarea</button></div>${lista}</div>`;
+}
+function formTareaDef(t) {
+  t = t || { titulo: '', detalle: '', dias: [1, 2, 3, 4, 5, 6, 0], hora: '', requiere_foto: true, asignado_a: null, activo: true };
+  const us = (TA.admin && TA.admin.usuarios) || [];
+  modal(`<h2>${t.id ? 'Editar tarea' : 'Nueva tarea'}</h2>
+    <label class="field">Tarea<input id="td-tit" type="text" maxlength="60" placeholder="Ej. Barrer y trapear" value="${esc(t.titulo)}"></label>
+    <label class="field">Indicaciones (opcional)<input id="td-det" type="text" maxlength="160" placeholder="Ej. Incluye bajo los refris" value="${esc(t.detalle || '')}"></label>
+    <div class="stack" style="gap:6px"><span style="font-weight:700">Días</span><div class="dias">${[1, 2, 3, 4, 5, 6, 0].map((d) => `<label><input type="checkbox" data-tdia="${d}" ${t.dias.includes(d) ? 'checked' : ''}><span>${DIAS[d].slice(0, 2)}</span></label>`).join('')}</div></div>
+    <label class="field">Hacerla antes de (opcional)<input id="td-hora" type="time" value="${esc(t.hora || '')}"></label>
+    <label class="field">¿Quién?<select id="td-quien"><option value="">Quien esté ese día</option>${us.map((x) => `<option value="${x.id}" ${t.asignado_a === x.id ? 'selected' : ''}>${esc(x.nombre)}</option>`).join('')}</select></label>
+    <label class="row" style="font-weight:700"><input type="checkbox" id="td-foto" ${t.requiere_foto ? 'checked' : ''}> Pedir foto de cómo quedó</label>
+    ${t.id ? `<label class="row" style="font-weight:700"><input type="checkbox" id="td-activa" ${t.activo ? 'checked' : ''}> Activa</label>` : ''}
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="td-ok" style="flex-grow:1">Guardar</button></div>`);
+  $('#td-ok').onclick = async () => {
+    const dias = [...document.querySelectorAll('[data-tdia]')].filter((x) => x.checked).map((x) => Number(x.dataset.tdia));
+    try {
+      await api('pos_tarea_guardar', { p_token: S.sesion.token, p_id: t.id || null, p_titulo: $('#td-tit').value, p_detalle: $('#td-det').value || null,
+        p_dias_json: dias, p_hora: $('#td-hora').value || null, p_requiere_foto: $('#td-foto').checked, p_asignado_a: $('#td-quien').value || null,
+        p_activo: $('#td-activa') ? $('#td-activa').checked : true });
+      cerrarModal(); toast('Tarea guardada'); TA.hoy = null; render();
+    } catch (e) { showErr(e); }
+  };
+}
+async function marcarTarea(id) {
+  const t = TA.hoy.tareas.find((x) => x.id === id); if (!t) return;
+  let foto = null;
+  if (t.requiere_foto) { foto = await tomarFoto(); if (!foto) return; }
+  modal(`<h2>${esc(t.titulo)}</h2>${foto ? `<img src="${foto}" alt="Foto de la tarea" style="width:100%;max-height:50vh;object-fit:contain;border-radius:12px;background:var(--soft)">` : ''}
+    <label class="field">Comentario (opcional)<input id="tm-nota" type="text" maxlength="120"></label>
+    <p class="small muted" style="margin:0">Al confirmar ya no se puede desmarcar.</p>
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="tm-ok" style="flex-grow:1">Confirmar, ya quedó</button></div>`);
+  $('#tm-ok').onclick = async () => {
+    $('#tm-ok').disabled = true;
+    try { await api('pos_tarea_marcar', { p_token: S.sesion.token, p_tarea: t.id, p_foto: foto, p_nota: $('#tm-nota').value || null }); cerrarModal(); toast('¡Tarea hecha!'); TA.hoy = null; render(); }
+    catch (e) { $('#tm-ok').disabled = false; showErr(e); }
+  };
+}
+
+// ---------- Inventario: conteo desde el celular ----------
+const CT = { data: null, filtro: 'pendientes', cat: '', q: '', reporte: null, historial: null, timers: {}, guardando: new Set() };
+async function cargarConteo(conHistorial = false) {
+  try {
+    CT.data = await api('pos_conteo_actual', { p_token: S.sesion.token });
+    CT.entradas = await api('pos_entradas', { p_token: S.sesion.token });
+    if (!S.productos.length) { S.productos = await api('pos_productos', { p_token: S.sesion.token }); store.set('productos', S.productos); }
+    if (conHistorial && S.sesion.usuario.es_dueno && !CT.data.conteo) {
+      CT.historial = await api('pos_conteos_historial', { p_token: S.sesion.token });
+      CT.diario = await api('pos_conteo_diario_resumen', { p_token: S.sesion.token });
+    }
+  } catch (e) { if (!(e instanceof SinRed)) showErr(e); }
+  if (S.vista === 'inventario') render();
+}
+// Actualiza solo el avance, sin redibujar la lista (para no interrumpir a quien escribe)
+async function conteoLigero(redibujar = false) {
+  if (!CT.data || !CT.data.conteo) return;
+  try {
+    const d = await api('pos_conteo_actual', { p_token: S.sesion.token });
+    if (!d.conteo) { CT.data = d; return render(); }
+    CT.data.conteo = d.conteo;
+    for (const [pid, l] of Object.entries(d.lineas)) if (!CT.timers[pid] && !CT.guardando.has(pid)) CT.data.lineas[pid] = l;
+    if (redibujar) { const box = $('#ct-lista'); if (box && !document.activeElement.classList.contains('cinput')) { const l = productosConteo(); box.innerHTML = l.length ? l.map(filaConteo).join('') : '<div class="empty">¡Todo contado en esta sección!</div>'; } }
+    pintarAvance();
+  } catch {}
+}
+function pintarAvance() {
+  const k = CT.data.conteo; const el = $('#ct-avance'); if (!el) return;
+  const pct = k.total ? Math.round((k.contados / k.total) * 100) : 0;
+  el.innerHTML = `<div class="row between"><b style="font-size:20px">${k.contados} de ${k.total} productos</b><span class="muted" style="font-weight:800">${pct}%</span></div>
+    <div style="height:12px;border-radius:999px;background:var(--soft);overflow:hidden"><div style="height:100%;width:${pct}%;background:linear-gradient(90deg,var(--amarillo),var(--sol),var(--coral),var(--rosa));transition:width .4s"></div></div>
+    <span class="small muted" style="font-weight:600">${k.personas.length ? 'Contando: ' + k.personas.map(esc).join(', ') : 'Nadie ha contado todavía'}</span>`;
+}
+function productosConteo() {
+  const L = (CT.data && CT.data.lineas) || {}; const q = CT.q.trim().toLowerCase();
+  let l = S.productos;
+  if (q) l = l.filter((p) => p.nombre.toLowerCase().includes(q) || (p.codigo_barras || '') === q || (p.codigo_barras || '').includes(q));
+  else {
+    if (CT.cat) l = l.filter((p) => p.categoria === CT.cat);
+    if (CT.filtro === 'pendientes') l = l.filter((p) => !L[p.id]);
+    if (CT.filtro === 'contados') l = l.filter((p) => L[p.id]);
+  }
+  return l.slice(0, 300);
+}
+function filaConteo(p) {
+  const l = (CT.data.lineas || {})[p.id];
+  return `<div class="ct-fila" data-pid="${p.id}" style="display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)">
+    <div style="min-width:0"><div style="font-weight:700;line-height:1.25">${esc(p.nombre)}</div>
+      <div class="small muted" style="font-weight:600">${esc(p.categoria)}${p.codigo_barras ? ' · ' + esc(p.codigo_barras) : ''}</div>
+      <div class="small ct-estado" style="font-weight:700;color:var(--green);min-height:16px">${l ? `✓ ${esc(l.por)}` : ''}</div></div>
+    <div class="qty" style="background:${l ? 'var(--green-bg)' : 'var(--soft)'}">
+      <button data-cmenos="${p.id}" aria-label="Uno menos">−</button>
+      <input class="cinput" data-cid="${p.id}" type="number" inputmode="numeric" min="0" step="1" value="${l ? Number(l.contado) : ''}" placeholder="—" aria-label="Cantidad contada de ${esc(p.nombre)}"
+        style="width:62px;height:40px;border:0;background:#fff;border-radius:9px;text-align:center;font-weight:800;font-size:18px;outline:none">
+      <button data-cmas="${p.id}" aria-label="Uno más">+</button></div></div>`;
+}
+
+function panelDiario() {
+  const D = CT.diario; if (!D) return '';
+  const c = D.cobertura; const pct = c.productos ? Math.round((c.al_dia / c.productos) * 100) : 0;
+  const filas = D.diferencias.slice(0, 15).map((d) => `<tr><th scope="row" style="font-weight:700">${esc(d.producto)}<div class="small muted" style="font-weight:600">${esc(d.por)} · ${fechaHora(d.cuando)}${d.reconteo ? ' · recontado' : ''}</div></th>
+      <td class="r">${Number(d.sistema)}</td><td class="r">${Number(d.contado)}</td>
+      <td class="r" style="font-weight:800;color:${Number(d.diferencia) < 0 ? 'var(--red)' : 'var(--amber)'}">${Number(d.diferencia) > 0 ? '+' : ''}${Number(d.diferencia)}</td><td class="r" style="font-weight:800">${mxnSigno(d.valor)}</td></tr>`).join('');
+  const personas = D.por_persona.map((p) => `<div class="row between" style="padding:10px 0;border-top:1px solid var(--line)"><b>${esc(p.nombre)}</b>
+      <span class="small" style="font-weight:700">${p.hechas} ${p.hechas === 1 ? 'conteo' : 'conteos'} · ${p.con_diferencia} con diferencia${Number(p.faltante) ? ` · <span style="color:var(--red)">faltante ${mxn(p.faltante)}</span>` : ''}</span></div>`).join('');
+  return `<div class="hero" style="background:var(--amarillo)"><span class="label" style="color:var(--ink)">Conteo diario guiado</span>
+      <div class="big" style="font-size:36px">${D.hechas} de ${D.meta} hoy</div>
+      <span style="font-weight:700">${D.liberadas ? 'La lista de hoy ya se liberó' : `La lista de hoy se libera a las ${hora(D.inicia_en)}`} (${D.modo === 'hora' ? 'hora fija' : 'hora al azar'}). Los productos salen al azar, uno por uno.${D.sin_escanear_hoy ? ` <u>${D.sin_escanear_hoy} sin escanear hoy.</u>` : ''}</span>
+      <div class="mini"><div>Al día<b>${pct}%</b></div><div>Atrasados<b>${c.atrasados}</b></div><div>Sin contar nunca<b>${c.nunca}</b></div></div></div>
+    ${D.pendientes.length ? `<div class="alert info"><b>Conteo en espera</b><span>${D.pendientes.map((p) => `${esc(p.por)} desde las ${hora(p.desde)}`).join(' · ')}</span></div>` : ''}
+    <div class="card pad stack" style="gap:6px"><span class="label">Diferencias encontradas</span>
+      ${filas ? `<div style="overflow-x:auto"><table class="t" style="min-width:520px"><thead><tr><th scope="col" style="width:44%">Producto</th><th scope="col" class="r">Sistema</th><th scope="col" class="r">Contado</th><th scope="col" class="r">Dif.</th><th scope="col" class="r">Valor</th></tr></thead><tbody>${filas}</tbody></table></div>` : '<p class="muted" style="margin:0;font-weight:600">Todavía no hay diferencias.</p>'}
+      <p class="small muted" style="margin:0;font-weight:600">El inventario de la caja ya se corrigió con cada conteo.</p></div>
+    ${personas ? `<div class="card pad stack" style="gap:0"><span class="label" style="padding-bottom:6px">Últimos 7 días por persona</span>${personas}</div>` : ''}
+    <details class="card pad"><summary style="font-weight:800;cursor:pointer">Ajustes del conteo del día</summary>
+      <div class="stack" style="margin-top:12px">
+        <div class="seg" role="radiogroup" aria-label="Cuándo se libera"><button class="${D.config.modo === 'azar' ? 'on' : ''}" data-cmodo="azar">Hora al azar</button><button class="${D.config.modo === 'hora' ? 'on' : ''}" data-cmodo="hora">Hora fija</button></div>
+        <label class="field" id="cf-hora-wrap" style="${D.config.modo === 'hora' ? '' : 'display:none'}">Hora del conteo<input id="cf-hora" type="time" value="${String(Math.floor(D.config.hora)).padStart(2, '0')}:${String(Math.round((D.config.hora % 1) * 60)).padStart(2, '0')}"></label>
+        <label class="field">Máximo de productos por día<input id="cf-max" type="number" min="5" max="300" value="${D.config.max}"></label>
+        <input type="hidden" id="cf-modo" value="${D.config.modo}">
+        <button class="btn primary" data-act="conteo-config">Guardar</button>
+        <p class="small muted" style="margin:0;font-weight:600">Al azar: cada día a una hora distinta, entre una hora después de abrir y tres antes de cerrar. Nadie sabe cuándo.</p>
+      </div></details>`;
+}
+function vistaInventario() {
+  const u = S.sesion.usuario;
+  if (!CT.data) { cargarConteo(true); return barraSuperior() + `<div class="empty">Cargando…</div>`; }
+  const k = CT.data.conteo;
+  if (CT.reporte) return barraSuperior() + vistaReporteConteo();
+  if (!k) {
+    const hist = (CT.historial || []).map((h) => `<div class="row between" style="padding:12px 0;border-top:1px solid var(--line)">
+        <div class="stack" style="gap:2px"><b>${fechaHora(h.creado_en)}${h.nota ? ' · ' + esc(h.nota) : ''}</b>
+        <span class="small muted" style="font-weight:600">${h.contados} contados · ${h.estado === 'cancelado' ? 'Cancelado' : h.aplicado ? 'Inventario ajustado' : 'Sin ajustar'}</span></div>
+        ${h.estado === 'cerrado' ? `<button class="btn" data-reporte="${h.id}">Ver reporte</button>` : ''}</div>`).join('');
+    return barraSuperior() + `<main class="wrap"><section class="stack" style="flex:1 1 100%;min-width:0;max-width:720px;margin:0 auto">
+      ${u.es_dueno ? panelDiario() : ''}
+      ${u.es_cajero ? `<div class="card pad stack"><b style="font-size:18px">Tu conteo del día</b>
+          <span class="muted" style="font-weight:600">${G.tarea ? 'Tienes productos por contar.' : G.fase === 'terminado' ? '✓ Ya se terminó el conteo de hoy.' : G.fase === 'espera' ? 'Todavía no es hora. Cuando toque, la app te avisa.' : 'Por ahora no hay nada que contar.'}${G.hechas ? ` Hoy contaste ${G.hechas}.` : ''}</span>
+          ${G.tarea ? `<button class="btn sol big" data-act="tarea-abrir">Contar ahora</button>` : ''}</div>` : ''}
+      ${panelEntradas()}
+      ${u.es_dueno ? `<div class="card pad stack">
+          <span class="label">Conteo completo (cierre)</span>
+          <label class="field">Nota (opcional)<input id="ct-nota" type="text" placeholder="Ej. Cierre de diciembre" maxlength="80"></label>
+          <button class="btn dark big" data-act="conteo-iniciar">Iniciar conteo</button>
+          <p class="small muted" style="margin:0;font-weight:600">Para un cierre: se cuenta todo desde los celulares, a ciegas, y al terminar el inventario se corrige solo. Pueden contar varias personas al mismo tiempo, cada una en su celular autorizado. Las ventas pueden seguir mientras cuentan.</p></div>
+        ${hist ? `<div class="card pad stack" style="gap:0"><span class="label" style="padding-bottom:6px">Conteos anteriores</span>${hist}</div>` : ''}`
+      : ''}
+    </section></main>`;
+  }
+  const cats = [...new Set(S.productos.map((p) => p.categoria))];
+  const lista = productosConteo();
+  setTimeout(pintarAvance, 0);
+  return barraSuperior() + `<main class="wrap" style="padding-bottom:24px"><section class="stack" style="flex:1 1 100%;min-width:0;max-width:760px;margin:0 auto">
+    <div class="card pad stack" style="gap:10px"><span class="label">Conteo en curso${k.nota ? ' · ' + esc(k.nota) : ''}</span><div id="ct-avance" class="stack" style="gap:8px"></div>
+      ${u.es_dueno ? `<div class="row" style="gap:8px"><button class="btn dark" data-act="conteo-terminar" style="flex:1">Terminar conteo</button><button class="btn" data-act="conteo-cancelar">Cancelar</button></div>` : ''}</div>
+    <div class="search-wrap">${ico('scan')}<input id="ct-buscar" class="search" type="text" placeholder="Escanea o busca un producto…" value="${esc(CT.q)}" autocomplete="off"></div>
+    <div class="row" style="gap:6px">${[['pendientes', 'Pendientes'], ['contados', 'Contados'], ['todos', 'Todos']].map(([v, l]) => `<button class="chip ${CT.filtro === v ? 'on' : ''}" data-cfiltro="${v}">${l}</button>`).join('')}</div>
+    <div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px"><button class="chip ${!CT.cat ? 'on' : ''}" data-ccat="" style="flex-shrink:0">Todas</button>${cats.map((c) => `<button class="chip ${CT.cat === c ? 'on' : ''}" data-ccat="${esc(c)}" style="flex-shrink:0"><i style="width:10px;height:10px;border-radius:3px;background:${colorCat(c)};display:inline-block"></i>${esc(c)}</button>`).join('')}</div>
+    <div class="card" id="ct-lista" style="overflow:hidden">${lista.length ? lista.map(filaConteo).join('') : `<div class="empty">${CT.filtro === 'pendientes' && !CT.q ? '¡Todo contado en esta sección!' : 'Sin resultados'}</div>`}</div>
+    <p class="small muted" style="margin:0;text-align:center;font-weight:600">Escribe la cantidad y presiona Enter para pasar al siguiente. Se guarda solo.</p>
+  </section></main>`;
+}
+function programarGuardado(pid, valor) {
+  clearTimeout(CT.timers[pid]);
+  CT.timers[pid] = setTimeout(() => { delete CT.timers[pid]; guardarConteo(pid, valor); }, 500);
+}
+async function guardarConteo(pid, valor) {
+  const n = Number(valor);
+  if (valor === '' || !Number.isFinite(n) || n < 0) return;
+  const fila = document.querySelector(`.ct-fila[data-pid="${pid}"]`);
+  CT.guardando.add(pid);
+  if (fila) fila.querySelector('.ct-estado').textContent = 'Guardando…';
+  try {
+    const r = await api('pos_conteo_guardar', { p_token: S.sesion.token, p_conteo: CT.data.conteo.id, p_producto: pid, p_cantidad: n });
+    CT.data.lineas[pid] = { contado: n, por: S.sesion.usuario.nombre, en: new Date().toISOString() };
+    CT.data.conteo.contados = r.contados;
+    if (!CT.data.conteo.personas.includes(S.sesion.usuario.nombre)) CT.data.conteo.personas.push(S.sesion.usuario.nombre);
+    if (fila) { fila.querySelector('.ct-estado').textContent = '✓ ' + S.sesion.usuario.nombre; fila.querySelector('.qty').style.background = 'var(--green-bg)'; }
+    pintarAvance();
+  } catch (e) {
+    if (fila) fila.querySelector('.ct-estado').textContent = '';
+    showErr(e);
+    if (e.code === 'CONTEO_CERRADO') { CT.data = null; render(); }
+  } finally { CT.guardando.delete(pid); }
+}
+function vistaReporteConteo() {
+  const R = CT.reporte; const s = R.resumen;
+  const filas = R.diferencias.slice(0, 200).map((d) => `<tr><th scope="row" style="font-weight:700">${esc(d.nombre)}<div class="small muted" style="font-weight:600">${esc(d.categoria)} · ${esc(d.por)}</div></th>
+    <td class="r">${Number(d.teorico)}</td><td class="r">${Number(d.contado)}</td>
+    <td class="r" style="font-weight:800;color:${Number(d.diferencia) < 0 ? 'var(--red)' : 'var(--amber)'}">${Number(d.diferencia) > 0 ? '+' : ''}${Number(d.diferencia)}</td>
+    <td class="r" style="font-weight:800">${mxnSigno(d.valor)}</td></tr>`).join('');
+  return `<main class="wrap"><section class="stack" style="flex:1 1 100%;min-width:0;max-width:900px;margin:0 auto">
+    <div class="row between"><h1 style="font-size:24px">Reporte del conteo</h1><button class="btn" data-act="reporte-cerrar">Regresar</button></div>
+    <div class="hero" style="background:${Number(s.faltante_valor) > 0 ? 'var(--rosa)' : 'var(--amarillo)'}">
+      <span class="label" style="color:var(--ink)">${fechaHora(R.conteo.creado_en)}${R.conteo.nota ? ' · ' + esc(R.conteo.nota) : ''} · ${R.conteo.aplicado ? 'Inventario ajustado' : R.conteo.estado === 'abierto' ? 'Vista previa' : 'Sin ajustar'}</span>
+      <div class="big" style="font-size:40px">Faltante ${mxn(s.faltante_valor)}</div>
+      <span style="font-weight:700">A costo. Sobrante ${mxn(s.sobrante_valor)}.</span>
+      <div class="mini"><div>Contados<b>${s.contados}</b></div><div>Con diferencia<b>${s.con_diferencia}</b></div><div>Sin contar<b>${R.sin_contar}</b></div></div></div>
+    ${R.sin_contar_con_existencia ? `<div class="alert aviso"><b>${R.sin_contar_con_existencia} productos sin contar tienen existencia en el sistema</b><span>Esos se quedan como estaban. Si ya no los tienes, cuéntalos con 0.</span></div>` : ''}
+    <div class="card" style="overflow-x:auto">${filas ? `<table class="t" style="min-width:560px"><thead><tr><th scope="col" style="width:44%">Producto</th><th scope="col" class="r" style="width:12%">Sistema</th><th scope="col" class="r" style="width:12%">Contado</th><th scope="col" class="r" style="width:14%">Diferencia</th><th scope="col" class="r" style="width:18%">Valor</th></tr></thead><tbody>${filas}</tbody></table>` : '<div class="empty">Todo cuadró: no hay diferencias.</div>'}</div>
+  </section></main>`;
+}
+async function terminarConteo() {
+  try {
+    const R = await api('pos_conteo_reporte', { p_token: S.sesion.token, p_conteo: CT.data.conteo.id });
+    const s = R.resumen;
+    modal(`<h2>Terminar conteo</h2>
+      <div class="kv"><span class="muted" style="font-weight:700">Productos contados</span><b class="r">${s.contados}</b>
+        <span class="muted" style="font-weight:700">Con diferencia</span><b class="r">${s.con_diferencia}</b>
+        <span class="muted" style="font-weight:700">Faltante (a costo)</span><b class="r" style="color:var(--red)">${mxn(s.faltante_valor)}</b>
+        <span class="muted" style="font-weight:700">Sobrante (a costo)</span><b class="r">${mxn(s.sobrante_valor)}</b></div>
+      ${R.sin_contar_con_existencia ? `<div class="alert aviso"><b>Faltan ${R.sin_contar_con_existencia} productos con existencia por contar</b><span>Si terminas ahora, esos se quedan con lo que dice el sistema.</span></div>` : ''}
+      <label class="row" style="font-weight:700"><input type="checkbox" id="ct-aplicar" checked> Ajustar el inventario de la caja con lo contado</label>
+      <p class="small muted" style="margin:0;font-weight:600">El ajuste respeta las ventas que se hicieron mientras contaban. Todo queda en la bitácora.</p>
+      <div class="row"><button class="btn" id="ct-prev">Ver diferencias</button><button class="btn" data-act="cerrar">Seguir contando</button><button class="btn dark" id="ct-ok" style="flex-grow:1">Terminar</button></div>`);
+    $('#ct-prev').onclick = () => { cerrarModal(); CT.reporte = R; render(); };
+    $('#ct-ok').onclick = async () => {
+      try {
+        const r = await api('pos_conteo_cerrar', { p_token: S.sesion.token, p_conteo: CT.data.conteo.id, p_aplicar: $('#ct-aplicar').checked });
+        cerrarModal(); CT.reporte = r; CT.data = { conteo: null, lineas: {} }; CT.historial = null; S.productos = [];
+        toast(r.conteo.aplicado ? `Conteo terminado: ${r.productos_ajustados} productos ajustados` : 'Conteo terminado sin ajustar'); render();
+      } catch (e) { showErr(e); }
+    };
+  } catch (e) { showErr(e); }
+}
+
+// ---------- Administración ----------
+async function cargarAdmin() {
+  try { S.admin = await api('pos_admin_datos', { p_token: S.sesion.token }); } catch (e) { showErr(e); }
+  if (S.vista === 'admin') render();
+}
+function vistaAdmin() {
+  const A = S.admin;
+  if (!A) { cargarAdmin(); return barraSuperior() + `<div class="empty">Cargando…</div>`; }
+  const tabs = [['usuarios', 'Usuarios'], ['productos', 'Productos'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
+  let cuerpo = '';
+  if (S.adminTab === 'usuarios') {
+    cuerpo = `<div class="row between"><h2 style="font-size:20px">Usuarios</h2><button class="btn primary" data-act="usuario-nuevo">Agregar usuario</button></div>
+      <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:40%">Nombre</th><th scope="col" style="width:30%">Rol</th><th scope="col" style="width:15%">Estado</th><th scope="col" style="width:15%"><br></th></tr></thead><tbody>
+      ${A.usuarios.map((u) => `<tr><th scope="row" style="font-weight:500">${esc(u.nombre)}</th><td>${[u.es_dueno && 'Dueño', u.es_cajero && 'Cajero'].filter(Boolean).join(' + ')}</td><td>${u.activo ? 'Activo' : '<span class="muted">Inactivo</span>'}</td><td class="r"><button class="btn" data-editar-usuario="${u.id}">Editar</button></td></tr>`).join('')}
+      </tbody></table></div><p class="small muted">Cada persona entra con su propio PIN. El socio que cubre turnos debe tener los roles Dueño + Cajero.</p>`;
+  } else if (S.adminTab === 'productos') {
+    cuerpo = `<div class="row between"><h2 style="font-size:20px">Productos (${A.productos.length})</h2><div class="row"><button class="btn" data-act="importar">Importar de Excel</button><button class="btn primary" data-act="producto-nuevo">Agregar producto</button></div></div>
+      <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:30%">Producto</th><th scope="col" style="width:16%">Categoría</th><th scope="col" style="width:16%">Código</th><th scope="col" class="r" style="width:12%">Precio</th><th scope="col" class="r" style="width:12%">Existencia</th><th scope="col" style="width:14%"><br></th></tr></thead><tbody>
+      ${A.productos.map((p) => `<tr style="${p.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:500">${esc(p.nombre)}${p.es_envase ? ' <span class="small muted">(envase)</span>' : ''}${p.rapido ? ' <span class="small" style="color:var(--blue)">★</span>' : ''}</th><td>${esc(p.categoria)}</td><td class="small">${esc(p.codigo_barras || '')}</td><td class="r">${mxn(p.precio)}</td><td class="r">${Number(p.existencia)}</td><td class="r"><button class="btn" data-editar-producto="${p.id}">Editar</button></td></tr>`).join('') || '<tr><td colspan="6"><div class="empty">Sin productos. Usa “Importar de Excel”.</div></td></tr>'}
+      </tbody></table></div>`;
+  } else if (S.adminTab === 'dispositivos') {
+    cuerpo = `<div class="row between"><h2 style="font-size:20px">Dispositivos autorizados</h2><button class="btn primary" data-act="dispositivo-nuevo">Autorizar uno nuevo</button></div>
+      <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:40%">Nombre</th><th scope="col" style="width:16%">Estado</th><th scope="col" style="width:28%">Solo dentro del negocio</th><th scope="col" style="width:16%"><br></th></tr></thead><tbody>
+      ${A.dispositivos.map((d) => `<tr><th scope="row" style="font-weight:500">${esc(d.nombre)}${d.actual ? ' <span class="small muted">(este)</span>' : ''}</th><td>${d.activo ? 'Activo' : '<span class="muted">Desactivado</span>'}</td><td>${d.activo ? `<label class="row" style="gap:8px;font-weight:600"><input type="checkbox" data-ubicdisp="${d.id}" ${d.exigir_ubicacion ? 'checked' : ''}> ${d.exigir_ubicacion ? 'Sí' : 'No'}</label>` : ''}</td><td class="r">${d.activo && !d.actual ? `<button class="btn danger" data-desactivar="${d.id}">Desactivar</button>` : ''}</td></tr>`).join('')}
+      </tbody></table></div><p class="small muted">Solo los dispositivos de esta lista pueden entrar al sistema. Si se pierde un celular, desactívalo aquí.</p>
+      <p class="small muted">"Solo dentro del negocio": ese equipo deja de funcionar para los empleados si no está en el Modelorama. Déjalo en "No" para la computadora de la caja. A los dueños nunca se les limita.</p>`;
+  } else if (S.adminTab === 'ajustes') {
+    const c = A.config;
+    cuerpo = `<h2 style="font-size:20px">Ajustes</h2><div class="card pad stack" style="max-width:520px">
+      <label class="field">Avisar diferencias de caja desde (pesos)<input id="cfg-umbral" type="number" min="0" value="${c.umbral_diferencia}"></label>
+      <label class="field">Bloquear la caja tras minutos sin uso<input id="cfg-min" type="number" min="1" max="60" value="${c.minutos_bloqueo}"></label>
+      <label class="field">Productos a contar en cada cambio de turno (fase 2)<input id="cfg-cont" type="number" min="1" max="30" value="${c.productos_conteo_turno}"></label>
+      <button class="btn primary" data-act="guardar-ajustes">Guardar</button></div>
+      <div class="card pad stack" style="max-width:520px"><h3>Ubicación del negocio</h3>
+        ${c.ubicacion ? `<p style="margin:0;font-weight:600">Fijada, con un radio de <b>${c.ubicacion.radio} m</b>. <a href="https://www.google.com/maps?q=${c.ubicacion.lat},${c.ubicacion.lng}" target="_blank" rel="noopener">Ver en el mapa</a></p>`
+          : '<p style="margin:0;font-weight:600" class="muted">Sin fijar. Mientras no la fijes, la app funciona en cualquier lugar.</p>'}
+        <label class="field">Radio permitido (metros)<input id="cfg-radio" type="number" min="50" max="1000" step="10" value="${c.ubicacion ? c.ubicacion.radio : 150}"></label>
+        <button class="btn primary" data-act="fijar-ubicacion">Fijar la ubicación aquí (estando en el negocio)</button>
+        ${c.ubicacion ? '<button class="btn" data-act="quitar-ubicacion">Quitar la restricción</button>' : ''}
+        <p class="small muted" style="margin:0">Hazlo desde tu celular, parado dentro del Modelorama. 150 m alcanza para la banqueta y la calle.</p></div>
+      <div class="card pad stack" style="max-width:520px"><h3>Mi PIN</h3><button class="btn" data-act="cambiar-pin">Cambiar mi PIN</button></div>`;
+  } else {
+    cuerpo = `<h2 style="font-size:20px">Bitácora (no se puede borrar)</h2><div id="bitacora" class="card"><div class="empty">Cargando…</div></div>`;
+    setTimeout(cargarBitacora, 0);
+  }
+  return barraSuperior() + `<main class="wrap"><div class="stack" style="flex:1 1 100%;min-width:0">
+    <div class="chips">${tabs.map(([v, l]) => `<button class="chip ${S.adminTab === v ? 'on' : ''}" data-admintab="${v}">${l}</button>`).join('')}</div>
+    ${cuerpo}</div></main>`;
+}
+
+async function cargarBitacora() {
+  try {
+    const ev = await api('pos_bitacora', { p_token: S.sesion.token, p_limite: 200 });
+    const el = $('#bitacora'); if (!el) return;
+    el.innerHTML = `<div style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:20%">Fecha y hora</th><th scope="col" style="width:20%">Evento</th><th scope="col" style="width:18%">Usuario</th><th scope="col" style="width:14%">Dispositivo</th><th scope="col" style="width:28%">Detalle</th></tr></thead><tbody>
+      ${ev.map((e) => `<tr><td class="small">${new Date(e.creado_en).toLocaleString('es-MX')}</td><td>${esc(e.tipo.replace(/_/g, ' '))}</td><td>${esc(e.usuario || '')}</td><td class="small">${esc(e.dispositivo || '')}</td><td class="small muted">${esc(resumenEvento(e))}</td></tr>`).join('')}
+      </tbody></table></div>`;
+  } catch (e) { showErr(e); }
+}
+function resumenEvento(e) {
+  const d = e.datos || {};
+  if (e.tipo === 'venta') return `Ticket #${e.ref} · ${mxn(d.total)} · ${d.metodo}`;
+  if (e.tipo === 'turno_entregado') return `Esperado ${mxn(d.esperado)} · contado ${mxn(d.contado)} · dif. ${mxnSigno(d.diferencia)}`;
+  if (e.tipo === 'turno_abierto' || e.tipo === 'turno_recibido') return `Fondo ${mxn(d.fondo)}`;
+  if (d.motivo) return d.motivo;
+  if (d.monto) return mxn(d.monto);
+  return '';
+}
+
+function formUsuario(u) {
+  modal(`<h2>${u ? 'Editar usuario' : 'Nuevo usuario'}</h2>
+    <label class="field">Nombre<input id="u-nombre" value="${esc(u?.nombre || '')}"></label>
+    <label class="field">${u ? 'Nuevo PIN (déjalo vacío para no cambiarlo)' : 'PIN (4 a 6 números)'}<input id="u-pin" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password"></label>
+    <label class="row"><input type="checkbox" id="u-dueno" ${u?.es_dueno ? 'checked' : ''}> Dueño (ve el tablero, autoriza y administra)</label>
+    <label class="row"><input type="checkbox" id="u-cajero" ${!u || u.es_cajero ? 'checked' : ''}> Cajero (puede atender la caja)</label>
+    ${u ? `<label class="row"><input type="checkbox" id="u-activo" ${u.activo ? 'checked' : ''}> Activo</label>` : ''}
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="u-ok" style="flex-grow:1">Guardar</button></div>`);
+  $('#u-ok').onclick = async () => {
+    try {
+      await api('pos_admin_guardar_usuario', { p_token: S.sesion.token, p_id: u?.id || null, p_nombre: $('#u-nombre').value, p_pin: $('#u-pin').value || null,
+        p_es_dueno: $('#u-dueno').checked, p_es_cajero: $('#u-cajero').checked, p_activo: u ? $('#u-activo').checked : true });
+      cerrarModal(); toast('Usuario guardado'); cargarAdmin();
+    } catch (e) { showErr(e); }
+  };
+}
+
+function formProducto(p) {
+  const cats = [...new Set((S.admin?.productos || []).map((x) => x.categoria))];
+  modal(`<h2>${p ? 'Editar producto' : 'Nuevo producto'}</h2>
+    <label class="field">Nombre<input id="p-nombre" value="${esc(p?.nombre || '')}"></label>
+    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
+      <label class="field">Precio de venta<input id="p-precio" type="number" min="0" step="0.5" value="${p?.precio ?? ''}"></label>
+      <label class="field">Costo (opcional)<input id="p-costo" type="number" min="0" step="0.5" value="${p?.costo ?? ''}"></label>
+      <label class="field">Categoría<input id="p-cat" list="cats" value="${esc(p?.categoria || '')}"><datalist id="cats">${cats.map((c) => `<option value="${esc(c)}">`).join('')}</datalist></label>
+      <label class="field">Código de barras<input id="p-cod" value="${esc(p?.codigo_barras || '')}"></label>
+      <label class="field">Existencia actual<input id="p-ex" type="number" step="1" value="${p ? Number(p.existencia) : 0}"></label>
+      <label class="field">Riesgo de robo<select id="p-riesgo">${[1, 2, 3].map((r) => `<option value="${r}" ${Number(p?.riesgo || 1) === r ? 'selected' : ''}>${['Bajo', 'Medio', 'Alto'][r - 1]}</option>`).join('')}</select></label>
+    </div>
+    <label class="row"><input type="checkbox" id="p-rapido" ${p?.rapido ? 'checked' : ''}> Botón de acceso rápido en la caja</label>
+    <label class="row"><input type="checkbox" id="p-envase" ${p?.es_envase ? 'checked' : ''}> Es envase retornable (su precio es el depósito)</label>
+    ${p ? `<label class="row"><input type="checkbox" id="p-activo" ${p.activo ? 'checked' : ''}> Activo (se vende)</label>` : ''}
+    <p class="small muted" style="margin:0">Cambiar la existencia a mano queda registrado como ajuste en la bitácora.</p>
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="p-ok" style="flex-grow:1">Guardar</button></div>`);
+  $('#p-ok').onclick = async () => {
+    const x = { id: p?.id, nombre: $('#p-nombre').value, precio: $('#p-precio').value, costo: $('#p-costo').value, categoria: $('#p-cat').value,
+      codigo_barras: $('#p-cod').value, existencia: $('#p-ex').value, riesgo: Number($('#p-riesgo').value),
+      rapido: $('#p-rapido').checked, es_envase: $('#p-envase').checked, activo: p ? $('#p-activo').checked : true };
+    if (!x.nombre.trim() || x.precio === '') return toast('Escribe nombre y precio.', true);
+    try { await api('pos_admin_guardar_productos', { p_token: S.sesion.token, p_lista: [x] }); cerrarModal(); toast('Producto guardado'); cargarAdmin(); S.productos = []; }
+    catch (e) { showErr(e); }
+  };
+}
+
+// Importar Excel/CSV con SheetJS (se carga solo cuando se usa)
+function cargarSheetJS() {
+  return new Promise((ok, no) => {
+    if (window.XLSX) return ok();
+    const s = document.createElement('script'); s.src = 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js';
+    s.onload = ok; s.onerror = () => no(new Error('No se pudo cargar el lector de Excel. Revisa el internet.')); document.head.appendChild(s);
+  });
+}
+const norm = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '');
+function mapearFila(f) {
+  const m = {}; for (const k of Object.keys(f)) m[norm(k)] = f[k];
+  const pick = (...ks) => { for (const k of ks) if (m[k] !== undefined && m[k] !== '') return m[k]; return undefined; };
+  const si = (v) => /^(si|sí|s|x|1|true|verdadero)$/i.test(String(v ?? '').trim());
+  const num = (v) => (v === undefined ? undefined : Number(String(v).replace(/[$,\s]/g, '')));
+  return {
+    nombre: pick('nombre', 'producto', 'descripcion', 'articulo'),
+    precio: num(pick('precio', 'precioventa', 'pventa', 'venta', 'preciopublico')),
+    costo: num(pick('costo', 'preciocompra', 'compra')),
+    categoria: pick('categoria', 'tipo', 'familia', 'departamento'),
+    codigo_barras: pick('codigo', 'codigobarras', 'codigodebarras', 'ean', 'sku', 'barcode')?.toString(),
+    existencia: num(pick('existencia', 'stock', 'inventario', 'cantidad')),
+    es_envase: si(pick('envase', 'esenvase', 'retornable')),
+    rapido: si(pick('rapido', 'acceso', 'favorito', 'masvendido')),
+  };
+}
+async function importar() {
+  modal(`<h2>Importar productos de Excel</h2>
+    <p class="muted" style="margin:0">El archivo debe tener una fila de encabezados. Columnas que reconozco: <b>Nombre</b> y <b>Precio</b> (obligatorias), y opcionalmente Categoría, Código de barras, Costo, Existencia, Envase (sí/no), Rápido (sí/no). Si un producto ya existe (mismo código o nombre) se actualiza.</p>
+    <input id="imp-file" type="file" accept=".xlsx,.xls,.csv">
+    <div id="imp-prev"></div>
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="imp-ok" style="flex-grow:1" disabled>Importar</button></div>`);
+  let lista = [];
+  $('#imp-file').onchange = async (ev) => {
+    try {
+      await cargarSheetJS();
+      const wb = XLSX.read(await ev.target.files[0].arrayBuffer());
+      const filas = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
+      lista = filas.map(mapearFila).filter((x) => x.nombre && Number.isFinite(x.precio));
+      const malas = filas.length - lista.length;
+      $('#imp-prev').innerHTML = `<div class="alert ${lista.length ? 'ok' : 'urgente'}"><b>${lista.length} productos listos para importar</b>${malas ? `<span>${malas} fila(s) sin nombre o precio se omitirán.</span>` : ''}</div>
+        <div style="max-height:220px;overflow:auto"><table class="t"><tbody>${lista.slice(0, 50).map((x) => `<tr><td>${esc(x.nombre)}</td><td class="small muted">${esc(x.categoria || '')}</td><td class="r">${mxn(x.precio)}</td></tr>`).join('')}</tbody></table></div>`;
+      $('#imp-ok').disabled = !lista.length;
+    } catch (e) { showErr(e); }
+  };
+  $('#imp-ok').onclick = async () => {
+    try {
+      let n = 0, a = 0;
+      for (let i = 0; i < lista.length; i += 200) {
+        const r = await api('pos_admin_guardar_productos', { p_token: S.sesion.token, p_lista: lista.slice(i, i + 200) }); n += r.nuevos; a += r.actualizados;
+      }
+      cerrarModal(); toast(`Importados: ${n} nuevos, ${a} actualizados`); S.productos = []; cargarAdmin();
+    } catch (e) { showErr(e); }
+  };
+}
+
+// ====== Eventos ======
+document.addEventListener('click', async (ev) => {
+  const el = ev.target.closest('button, [data-verfoto]'); if (!el) return;
+  const d = el.dataset;
+  // Login
+  if (d.lpin) {
+    if (d.lpin === 'b') pinLogin = pinLogin.slice(0, -1);
+    else if (d.lpin === 'ok') { const p = pinLogin; pinLogin = ''; render(); return entrar(p); }
+    else if (pinLogin.length < 6) pinLogin += d.lpin;
+    return render();
+  }
+  if (d.vista) { S.vista = d.vista; if (d.vista === 'inventario') { CT.data = null; CT.reporte = null; } if (d.vista === 'tareas') TA.hoy = null; if (d.vista === 'tablero') S.tablero = null; if (d.vista === 'admin') S.admin = null; if (d.vista === 'caja') refrescar(true); return render(); }
+  if (d.add) return agregar(d.add);
+  if (d.cat) { S.categoria = d.cat; S.filtro = ''; return render(); }
+  if (d.mas) { S.ticket[+d.mas].cantidad++; return render(); }
+  if (d.menos) { const l = S.ticket[+d.menos]; l.cantidad--; if (l.cantidad <= 0) S.ticket.splice(+d.menos, 1); return render(); }
+  if (d.quitar) { S.ticket.splice(+d.quitar, 1); return render(); }
+  if (d.pagar) return pagar(d.pagar);
+  if (d.cancelar) {
+    const r = await pedirTexto(`Cancelar ticket #${d.cancelar}`, 'Motivo de la cancelación'); if (!r) return;
+    return solicitar('cancelacion', { venta_id: Number(d.cancelar) }, r.texto);
+  }
+  if (d.tipoCierre) { CAMBIO = { paso: 1, tipo: d.tipoCierre }; return render(); }
+  if (d.admintab) { S.adminTab = d.admintab; return render(); }
+  if (d.entrada) return verEntrada(d.entrada);
+  if (d.verfoto) return verFoto(ev.target.src, 'Ticket');
+  if (d.tmarcar) return marcarTarea(d.tmarcar);
+  if (d.teditar) return formTareaDef(TA.admin.tareas.find((x) => x.id === d.teditar));
+  if (d.tfoto) { try { const r = await api('pos_tarea_foto', { p_token: S.sesion.token, p_id: d.tfoto }); if (r && r.foto) verFoto(r.foto, r.nota || 'Tarea'); } catch (e) { showErr(e); } return; }
+  if (d.cmodo) { $('#cf-modo').value = d.cmodo; document.querySelectorAll('[data-cmodo]').forEach((b) => b.classList.toggle('on', b.dataset.cmodo === d.cmodo)); $('#cf-hora-wrap').style.display = d.cmodo === 'hora' ? '' : 'none'; return; }
+  if (d.enmas || d.enmenos) { const l = EN.lineas[Number(d.enmas || d.enmenos)]; l.cantidad = Math.max(1, l.cantidad + (d.enmas ? 1 : -1)); return render(); }
+  if (d.enquitar) { EN.lineas.splice(Number(d.enquitar), 1); return render(); }
+  if (d.ensug) { const p = S.productos.find((x) => x.id === d.ensug); $('#en-buscar').value = ''; $('#en-sug').style.display = 'none'; return enAgregar(p); }
+  if (d.cfiltro) { CT.filtro = d.cfiltro; render(); return conteoLigero(true); }
+  if (d.ccat !== undefined) { CT.cat = d.ccat; render(); return conteoLigero(true); }
+  if (d.cmas || d.cmenos) {
+    const pid = d.cmas || d.cmenos; const inp = document.querySelector(`.cinput[data-cid="${pid}"]`);
+    const v = Math.max(0, (Number(inp.value) || 0) + (d.cmas ? 1 : -1)); inp.value = v; programarGuardado(pid, String(v)); return;
+  }
+  if (d.reporte) { try { CT.reporte = await api('pos_conteo_reporte', { p_token: S.sesion.token, p_conteo: d.reporte }); render(); } catch (e) { showErr(e); } return; }
+  if (d.editarUsuario) return formUsuario(S.admin.usuarios.find((u) => u.id === d.editarUsuario));
+  if (d.editarProducto) return formProducto(S.admin.productos.find((p) => p.id === d.editarProducto));
+  if (d.desactivar) {
+    if (!confirmarSimple('¿Desactivar este dispositivo? Ya no podrá entrar al sistema.')) return;
+    try { await api('pos_admin_desactivar_dispositivo', { p_token: S.sesion.token, p_id: d.desactivar }); cargarAdmin(); } catch (e) { showErr(e); } return;
+  }
+  if (d.resolver) {
+    let nota = null;
+    if (d.ok === '0') { const r = await pedirTexto('Rechazar solicitud', 'Motivo (lo verá el cajero)'); if (!r) return; nota = r.texto; }
+    try { await api('pos_resolver_solicitud', { p_token: S.sesion.token, p_solicitud: d.resolver, p_aprobar: d.ok === '1', p_nota: nota }); toast(d.ok === '1' ? 'Aprobado' : 'Rechazado'); cargarTablero(); }
+    catch (e) { showErr(e); } return;
+  }
+  switch (d.act) {
+    case 'cerrar': return cerrarModal();
+    case 'salir': return salir();
+    case 'guardar-llave': {
+      // Acepta la llave aunque venga con comillas, espacios, saltos de línea o dentro de un enlace
+      const crudo = decodeURIComponent($('#llave-in').value || '');
+      const m = crudo.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.[0-9a-f]{20,}/i);
+      if (!m) return toast('No reconozco esa llave. Debe empezar con números y letras, tener un punto en medio y copiarse completa.', true);
+      const v = m[0];
+      store.set('llave', v); S.llave = v; return render();
+    }
+    case 'vaciar': S.ticket = []; return render();
+    case 'devolver-envase': {
+      const env = S.productos.filter((p) => p.es_envase);
+      if (!env.length) return toast('No hay envases dados de alta. Márcalos en Administración › Productos.', true);
+      modal(`<h2>Devolver envase</h2><p class="muted" style="margin:0">El cliente regresa envases vacíos y se le devuelve el depósito.</p>
+        <div class="grid-q">${env.map((p) => `<button class="qb" data-dev="${p.id}"><b>${esc(p.nombre)}</b><span>Depósito ${mxn(p.precio)}</span></button>`).join('')}</div>
+        <button class="btn" data-act="cerrar">Cerrar</button>`);
+      $('#modal').querySelectorAll('[data-dev]').forEach((b) => (b.onclick = () => { cerrarModal(); agregar(b.dataset.dev, 'devolucion_envase'); }));
+      return;
+    }
+    case 'retiro': {
+      modal(`<h2>Retiro o gasto</h2><p class="muted" style="margin:0">Necesita autorización de un dueño.</p>
+        <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"><button class="btn big" id="t-ret">Retiro de efectivo</button><button class="btn big" id="t-gas">Gasto (hielo, proveedor…)</button></div>
+        <button class="btn" data-act="cerrar">Cancelar</button>`);
+      const go = async (tipo) => { cerrarModal(); const r = await pedirTexto(tipo === 'retiro' ? 'Retiro de efectivo' : 'Gasto', 'Motivo', { monto: true }); if (r) solicitar(tipo, { monto: r.monto }, r.texto); };
+      $('#t-ret').onclick = () => go('retiro'); $('#t-gas').onclick = () => go('gasto'); return;
+    }
+    case 'cajon': {
+      const r = await pedirTexto('Abrir cajón sin venta', 'Motivo', { detalle: 'Se registra y se avisa a los dueños.' }); if (!r) return;
+      try { await api('pos_abrir_cajon', { p_token: S.sesion.token, p_motivo: r.texto }); toast('Registrado'); } catch (e) { showErr(e); } return;
+    }
+    case 'mis-ventas': return verVentasTurno(false);
+    case 'pedir-cancelacion': return verVentasTurno(true);
+    case 'pedir-descuento': {
+      const r = await pedirTexto('Pedir descuento', 'Motivo', { monto: true }); if (r) solicitar('descuento', { monto: r.monto }, r.texto); return;
+    }
+    case 'autorizar-pin': {
+      const pin = await pedirPin('PIN del dueño', 'Un dueño presente autoriza esta solicitud.'); if (!pin) return;
+      try { await api('pos_autorizar_con_pin', { p_token: S.sesion.token, p_solicitud: d.id, p_pin_dueno: pin }); toast('Autorizado'); refrescar(); } catch (e) { showErr(e); } return;
+    }
+    case 'usar-descuento':
+      if (S.ticket.some((l) => l.solicitud_id === d.id)) return;
+      S.ticket.push({ tipo: 'descuento', solicitud_id: d.id, monto: Number(d.monto), motivo: d.motivo }); return render();
+    case 'abrir-turno': {
+      const c = leerConteo('c-abrir');
+      if (!confirmarSimple(`¿Abrir turno con ${mxn(c.total)} de fondo?`)) return;
+      try { await api('pos_abrir_turno', { p_token: S.sesion.token, p_conteo: c.conteo }); toast('Turno abierto'); refrescar(true); } catch (e) { showErr(e); } return;
+    }
+    case 'ir-cambio':
+      if (S.ticket.length) return toast('Primero termina o vacía la venta actual.', true);
+      if (cola.items().length) return toast('Hay ventas sin enviar. Espera a tener internet para cambiar de turno.', true);
+      CAMBIO = { paso: 1, tipo: 'cambio' }; S.vista = 'cambio'; return render();
+    case 'cambio-salir': CAMBIO = null; S.vista = 'caja'; return render();
+    case 'entregar': {
+      const c = leerConteo('c-entrega');
+      const pin = await pedirPin('Firma con tu PIN', `Entregas ${mxn(c.total)}. Después de firmar no se puede corregir.`); if (!pin) return;
+      try {
+        const r = await api('pos_entregar_turno', { p_token: S.sesion.token, p_pin: pin, p_conteo: c.conteo, p_tipo: CAMBIO.tipo });
+        CAMBIO = { ...CAMBIO, paso: 2, resultado: r }; render();
+      } catch (e) { showErr(e); } return;
+    }
+    case 'recibir': return recibirTurno();
+    case 'cambio-fin': CAMBIO = null; S.vista = 'caja'; S.sesion = null; store.del('sesion'); return render();
+    case 'usuario-nuevo': return formUsuario(null);
+    case 'producto-nuevo': return formProducto(null);
+    case 'importar': return importar();
+    case 'dispositivo-nuevo': {
+      const r = await pedirTexto('Autorizar dispositivo', 'Nombre (ej. "Celular de Socio 2")'); if (!r) return;
+      try {
+        const x = await api('pos_admin_crear_dispositivo', { p_token: S.sesion.token, p_nombre: r.texto });
+        const link = `${location.origin}${location.pathname}#llave=${x.llave}`;
+        modal(`<h2>Enlace de acceso</h2><p class="muted" style="margin:0">Abre este enlace <b>una sola vez</b> en el dispositivo nuevo. No lo compartas en grupos: quien lo tenga puede intentar entrar (aún necesita un PIN).</p>
+          <textarea readonly style="width:100%;min-height:90px;font-size:13px;padding:10px;border:1px solid #CFCAC0;border-radius:10px">${esc(link)}</textarea>
+          <div class="row"><button class="btn primary" id="cp">Copiar enlace</button><button class="btn" data-act="cerrar">Listo</button></div>`);
+        $('#cp').onclick = () => navigator.clipboard.writeText(link).then(() => toast('Copiado'));
+        cargarAdmin();
+      } catch (e) { showErr(e); } return;
+    }
+    case 'guardar-ajustes':
+      try {
+        await api('pos_admin_config', { p_token: S.sesion.token, p_config: { umbral_diferencia: Number($('#cfg-umbral').value), minutos_bloqueo: Number($('#cfg-min').value), productos_conteo_turno: Number($('#cfg-cont').value) } });
+        toast('Ajustes guardados'); cargarAdmin();
+      } catch (e) { showErr(e); } return;
+    case 'conteo-iniciar':
+      try { await api('pos_conteo_iniciar', { p_token: S.sesion.token, p_nota: ($('#ct-nota') || {}).value || null }); CT.filtro = 'pendientes'; toast('Conteo iniciado. Ya pueden contar desde los celulares.'); cargarConteo(); } catch (e) { showErr(e); } return;
+    case 'conteo-terminar': return terminarConteo();
+    case 'conteo-config': {
+      const [hh, mm] = ($('#cf-hora').value || '09:00').split(':').map(Number);
+      try { await api('pos_conteo_config', { p_token: S.sesion.token, p_modo: $('#cf-modo').value, p_hora: hh + mm / 60, p_max: Number($('#cf-max').value) || 60 }); toast('Ajustes del conteo guardados'); CT.data = null; render(); } catch (e) { showErr(e); }
+      return;
+    }
+    case 'entrada-nueva': EN.lineas = []; EN.proveedor = ''; EN.foto = null; S.vista = 'entrada'; return render();
+    case 'entrada-salir': if (EN.lineas.length && !confirmarSimple('¿Descartar esta entrada?')) return; S.vista = 'inventario'; CT.data = null; return render();
+    case 'entrada-escanear': { EN.proveedor = $('#en-prov').value; const c = await escanear('Escanea un producto que llegó'); if (!c) return;
+      const n = (x) => String(x || '').trim().replace(/^0+/, ''); const p = S.productos.find((x) => x.codigo_barras && n(x.codigo_barras) === n(c));
+      if (!p) return toast('Ese código no está en el catálogo. Búscalo por nombre o pide al dueño que lo dé de alta.', true);
+      return enAgregar(p); }
+    case 'entrada-foto': { EN.proveedor = $('#en-prov').value; const f = await tomarFoto(); if (f) { EN.foto = f; render(); } return; }
+    case 'entrada-enviar': {
+      EN.proveedor = $('#en-prov').value;
+      if (!EN.lineas.length) return toast('Agrega al menos un producto.', true);
+      if (!EN.foto && !confirmarSimple('No tomaste foto del ticket. ¿Enviar así?')) return;
+      EN.enviando = true; render();
+      try { await api('pos_entrada_crear', { p_token: S.sesion.token, p_proveedor: EN.proveedor || null, p_nota: null, p_foto: EN.foto, p_lineas: EN.lineas.map((l) => ({ producto_id: l.producto_id, cantidad: l.cantidad })) });
+        EN.enviando = false; EN.lineas = []; EN.foto = null; S.vista = 'inventario'; CT.data = null; toast('Entrada enviada. Un dueño la va a revisar.'); render(); }
+      catch (e) { EN.enviando = false; render(); showErr(e); }
+      return;
+    }
+    case 'tarea-nueva': return formTareaDef(null);
+    case 'ubic-reintentar': toast('Revisando tu ubicación…'); { const ok = await verificarUbicacion(); if (ok) { toast('Listo, estás en el negocio'); refrescar(); buscarTarea(true); } } return;
+    case 'fijar-ubicacion': {
+      toast('Obteniendo tu ubicación…');
+      const g = await leerGps(); if (g.error) return toast(g.error, true);
+      if (!confirmarSimple(`¿Fijar aquí la ubicación del negocio? (precisión ±${Math.round(g.precision)} m)`)) return;
+      try { const r = await api('pos_admin_fijar_ubicacion', { p_token: S.sesion.token, p_lat: g.lat, p_lng: g.lng, p_precision: g.precision, p_radio: Number($('#cfg-radio').value) || 150 }); toast(`Ubicación fijada, radio ${r.radio} m`); cargarAdmin(); } catch (e) { showErr(e); }
+      return;
+    }
+    case 'quitar-ubicacion':
+      if (!confirmarSimple('¿Quitar la restricción? La app de empleado volverá a funcionar en cualquier lugar.')) return;
+      try { await api('pos_admin_fijar_ubicacion', { p_token: S.sesion.token, p_lat: null, p_lng: null, p_precision: null, p_radio: null }); toast('Restricción quitada'); cargarAdmin(); } catch (e) { showErr(e); }
+      return;
+    case 'tarea-abrir': G.visible = true; return buscarTarea(true);
+    case 'tarea-cerrar': G.visible = false; return pintarTarea();
+    case 'tarea-listo': return tareaListo();
+    case 'tarea-escanear': return tareaEscanear();
+    case 'tarea-sin-codigo':
+      if (!confirmarSimple('¿Seguro que no tiene código o no se puede leer? A los dueños les aparecerá como "sin escanear".')) return;
+      G.codigo = ''; return pintarTarea();
+    case 'tarea-mas': case 'tarea-menos': { const i = $('#tarea-n'); i.value = Math.max(0, (Number(i.value) || 0) + (d.act === 'tarea-mas' ? 1 : -1)); return; }
+    case 'conteo-cancelar':
+      if (!confirmarSimple('¿Cancelar el conteo? Lo contado se descarta y el inventario no cambia.')) return;
+      try { await api('pos_conteo_cancelar', { p_token: S.sesion.token, p_conteo: CT.data.conteo.id }); CT.data = null; CT.historial = null; toast('Conteo cancelado'); render(); } catch (e) { showErr(e); } return;
+    case 'reporte-cerrar': CT.reporte = null; CT.data = null; return render();
+    case 'cambiar-pin': {
+      const a = await pedirPin('Tu PIN actual'); if (!a) return;
+      const n = await pedirPin('Tu PIN nuevo', 'De 4 a 6 números.'); if (!n) return;
+      try { await api('pos_cambiar_pin', { p_token: S.sesion.token, p_pin_actual: a, p_pin_nuevo: n }); toast('PIN cambiado'); } catch (e) { showErr(e); } return;
+    }
+  }
+});
+
+function confirmarSimple(msg) { return window.confirm(msg); }
+
+document.addEventListener('input', (ev) => {
+  if (ev.target.dataset && ev.target.dataset.encant !== undefined) { const l = EN.lineas[Number(ev.target.dataset.encant)]; if (l) l.cantidad = Math.max(1, Number(ev.target.value) || 1); return; }
+  if (ev.target.id === 'en-prov') { EN.proveedor = ev.target.value; return; }
+  if (ev.target.id === 'en-buscar') {
+    const q = ev.target.value.trim().toLowerCase(); const box = $('#en-sug');
+    const l = q.length < 2 ? [] : S.productos.filter((p) => p.nombre.toLowerCase().includes(q) || (p.codigo_barras || '').includes(q)).slice(0, 8);
+    box.style.display = l.length ? '' : 'none';
+    box.innerHTML = l.map((p) => `<button class="lista-item" data-ensug="${p.id}" style="grid-template-columns:minmax(0,1fr) auto;width:100%;background:none;border:0;border-top:1px solid var(--line);text-align:left;font:inherit;cursor:pointer"><b>${esc(p.nombre)}</b><span class="small muted">${esc(p.categoria)}</span></button>`).join('');
+    return;
+  }
+  if (ev.target.classList && ev.target.classList.contains('cinput')) return programarGuardado(ev.target.dataset.cid, ev.target.value);
+  if (ev.target.id === 'ct-buscar') {
+    CT.q = ev.target.value; const box = $('#ct-lista'); if (!box) return;
+    const l = productosConteo(); box.innerHTML = l.length ? l.map(filaConteo).join('') : '<div class="empty">Sin resultados</div>'; return;
+  }
+  if (ev.target.id === 'buscar') {
+    S.filtro = ev.target.value; const g = $('#productos'); if (g) g.innerHTML = botonesProductos();
+    document.querySelectorAll('.bloques [data-cat]').forEach((c) => c.classList.toggle('on', !S.filtro && c.dataset.cat === S.categoria));
+    const zt = $('#zona-titulo'); if (zt) zt.textContent = tituloZona();
+  }
+  if (ev.target.matches('[data-den]')) {
+    const box = ev.target.closest('[id^="c-"]'); const r = leerConteo(box.id);
+    const t = $('#tot-' + box.id); if (t) t.textContent = mxn(r.total);
+  }
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Enter' && ev.target.id === 'tarea-n') { ev.preventDefault(); return tareaListo(); }
+  if (G.visible && $('#tarea-fs') && $('#tarea-fs').innerHTML) return;
+  if (ev.key === 'Enter' && ev.target.classList && ev.target.classList.contains('cinput')) {
+    ev.preventDefault(); const pid = ev.target.dataset.cid; clearTimeout(CT.timers[pid]); delete CT.timers[pid]; guardarConteo(pid, ev.target.value);
+    const todos = [...document.querySelectorAll('.cinput')]; const sig = todos[todos.indexOf(ev.target) + 1];
+    if (sig) { sig.focus(); sig.select(); } else ev.target.blur();
+    return;
+  }
+  if (ev.key === 'Enter' && ev.target.id === 'ct-buscar') {
+    const v = ev.target.value.trim(); const p = S.productos.find((x) => x.codigo_barras && x.codigo_barras === v);
+    const inp = p ? document.querySelector(`.cinput[data-cid="${p.id}"]`) : document.querySelector('.cinput');
+    if (inp) { inp.focus(); inp.select(); } else toast('Producto no encontrado', true);
+    return;
+  }
+  // Lector de código de barras: escribe el código y manda Enter
+  if (ev.target.id === 'buscar' && ev.key === 'Enter') {
+    const v = ev.target.value.trim(); if (!v) return;
+    const exacto = S.productos.find((p) => p.codigo_barras && p.codigo_barras === v);
+    const lista = productosFiltrados();
+    if (exacto) agregar(exacto.id); else if (lista.length === 1) agregar(lista[0].id); else toast('Producto no encontrado', true);
+  }
+  // Teclado en pantalla de PIN
+  if (!S.sesion && S.llave && !$('#modal').innerHTML) {
+    if (/^[0-9]$/.test(ev.key) && pinLogin.length < 6) { pinLogin += ev.key; render(); }
+    else if (ev.key === 'Backspace') { pinLogin = pinLogin.slice(0, -1); render(); }
+    else if (ev.key === 'Enter' && pinLogin.length >= 4) { const p = pinLogin; pinLogin = ''; render(); entrar(p); }
+  }
+});
+
+// ====== Inicio ======
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+leerLlaveDeUrl();
+if (S.sesion) { S.vista = S.sesion.usuario.es_cajero && !(S.sesion.usuario.es_dueno && esCel()) ? 'caja' : 'tablero'; refrescar(true).then(() => buscarTarea(true)); } else render();
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.sesion) buscarTarea(esCel()); });
+setInterval(() => { if (S.sesion) buscarTarea('auto'); }, 90000);
+setInterval(() => { if (S.sesion && S.requiereUbic) verificarUbicacion(); }, 4 * 60000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && S.sesion && (S.requiereUbic || S.ubicBloqueo)) verificarUbicacion(); });
+
+// Interruptor "Solo dentro del negocio" en Dispositivos
+document.addEventListener('change', async (ev) => {
+  const id = ev.target.dataset && ev.target.dataset.ubicdisp; if (!id) return;
+  try { await api('pos_admin_dispositivo_ubicacion', { p_token: S.sesion.token, p_id: id, p_exigir: ev.target.checked }); toast(ev.target.checked ? 'Ese equipo ahora solo funciona dentro del negocio' : 'Ese equipo funciona en cualquier lugar'); cargarAdmin(); }
+  catch (e) { ev.target.checked = !ev.target.checked; showErr(e); }
+});
