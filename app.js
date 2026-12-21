@@ -121,6 +121,7 @@ const S = {
   filtro: '', categoria: '__rapidos',
   online: true,
   tablero: null, admin: null, adminTab: 'usuarios',
+  ex: { q: '', filtro: 'todos', cat: '' },   // Administración › Existencias
   ultimaAccion: Date.now(),
 };
 
@@ -1177,13 +1178,15 @@ async function cargarAdmin() {
 function vistaAdmin() {
   const A = S.admin;
   if (!A) { cargarAdmin(); return barraSuperior() + `<div class="empty">Cargando…</div>`; }
-  const tabs = [['usuarios', 'Usuarios'], ['productos', 'Productos'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
+  const tabs = [['usuarios', 'Usuarios'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
   let cuerpo = '';
   if (S.adminTab === 'usuarios') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Usuarios</h2><button class="btn primary" data-act="usuario-nuevo">Agregar usuario</button></div>
       <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:40%">Nombre</th><th scope="col" style="width:30%">Rol</th><th scope="col" style="width:15%">Estado</th><th scope="col" style="width:15%"><br></th></tr></thead><tbody>
       ${A.usuarios.map((u) => `<tr><th scope="row" style="font-weight:500">${esc(u.nombre)}</th><td>${[u.es_dueno && 'Dueño', u.es_cajero && 'Cajero'].filter(Boolean).join(' + ')}</td><td>${u.activo ? 'Activo' : '<span class="muted">Inactivo</span>'}</td><td class="r"><button class="btn" data-editar-usuario="${u.id}">Editar</button></td></tr>`).join('')}
       </tbody></table></div><p class="small muted">Cada persona entra con su propio PIN. El socio que cubre turnos debe tener los roles Dueño + Cajero.</p>`;
+  } else if (S.adminTab === 'existencias') {
+    cuerpo = vistaExistencias(A);
   } else if (S.adminTab === 'productos') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Productos (${A.productos.length})</h2><div class="row"><button class="btn" data-act="importar">Importar de Excel</button><button class="btn primary" data-act="producto-nuevo">Agregar producto</button></div></div>
       <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:30%">Producto</th><th scope="col" style="width:16%">Categoría</th><th scope="col" style="width:16%">Código</th><th scope="col" class="r" style="width:12%">Precio</th><th scope="col" class="r" style="width:12%">Existencia</th><th scope="col" style="width:14%"><br></th></tr></thead><tbody>
@@ -1217,6 +1220,73 @@ function vistaAdmin() {
   return barraSuperior() + `<main class="wrap"><div class="stack" style="flex:1 1 100%;min-width:0">
     <div class="chips">${tabs.map(([v, l]) => `<button class="chip ${S.adminTab === v ? 'on' : ''}" data-admintab="${v}">${l}</button>`).join('')}</div>
     ${cuerpo}</div></main>`;
+}
+
+// ---------- Existencias (solo dueño) ----------
+// Paquete y pieza: una lata suelta cuenta también las que vienen en paquetes cerrados
+// (12 packs, six). Así "en cero" quiere decir que no hay ni sueltas ni paquetes.
+function existenciasCalc(A) {
+  const todos = A.productos || [];
+  const porId = new Map(todos.map((p) => [p.id, p]));
+  const paquetesDe = new Map();
+  for (const k of todos) if (k.pieza_id) { if (!paquetesDe.has(k.pieza_id)) paquetesDe.set(k.pieza_id, []); paquetesDe.get(k.pieza_id).push(k); }
+  return todos.filter((p) => p.activo).map((p) => {
+    const sueltas = Number(p.existencia) || 0;
+    const paqs = (paquetesDe.get(p.id) || []).map((k) => ({ nombre: k.nombre, cerrados: Number(k.existencia) || 0, piezas: Number(k.piezas_por_paquete) || 0 }));
+    const enPaquetes = paqs.reduce((t, k) => t + Math.max(0, k.cerrados) * k.piezas, 0);
+    const total = sueltas + enPaquetes;
+    const pieza = p.pieza_id ? porId.get(p.pieza_id) : null;
+    return { p, sueltas, paqs, enPaquetes, total, pieza };
+  });
+}
+function filtrarExistencias(lista) {
+  const q = norm(S.ex.q);
+  let l = lista;
+  if (S.ex.cat) l = l.filter((x) => x.p.categoria === S.ex.cat);
+  if (S.ex.filtro === 'cero') l = l.filter((x) => x.total <= 0);
+  if (S.ex.filtro === 'con') l = l.filter((x) => x.total > 0);
+  if (q) l = l.filter((x) => norm(x.p.nombre).includes(q) || (x.p.codigo_barras || '').includes(S.ex.q.trim()));
+  return l;
+}
+const fmtN = (n) => Number(n).toLocaleString('es-MX', { maximumFractionDigits: 2 });
+function filaExistencia(x) {
+  const { p } = x; const cero = x.total <= 0;
+  let detalle = '';
+  if (p.pieza_id) {
+    detalle = `Paquetes cerrados de ${fmtN(p.piezas_por_paquete)}${x.pieza ? ' · ' + esc(x.pieza.nombre) : ''}`;
+  } else if (x.paqs.length) {
+    detalle = `${fmtN(x.sueltas)} sueltas` + x.paqs.map((k) => ` + ${fmtN(k.cerrados)} ${k.cerrados === 1 ? 'paquete' : 'paquetes'} de ${fmtN(k.piezas)}`).join('');
+  }
+  const unidad = p.pieza_id ? (x.total === 1 ? 'paquete' : 'paquetes') : (x.paqs.length ? 'piezas en total' : '');
+  return `<div style="display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)">
+    <div style="min-width:0"><div style="font-weight:700;line-height:1.25">${esc(p.nombre)}</div>
+      <div class="small muted" style="font-weight:600">${esc(p.categoria)}${p.codigo_barras ? ' · ' + esc(p.codigo_barras) : ''}</div>
+      ${detalle ? `<div class="small" style="font-weight:700;color:var(--ink);margin-top:2px">${detalle}</div>` : ''}</div>
+    <div style="text-align:right;min-width:86px">
+      <div class="num" style="font-size:24px;font-weight:800;line-height:1.1;color:${cero ? 'var(--red)' : 'var(--ink)'}">${fmtN(x.total)}</div>
+      <div class="small" style="font-weight:700;color:${cero ? 'var(--red)' : 'var(--muted)'}">${cero ? 'Agotado' : unidad}</div></div></div>`;
+}
+function pintarExistencias() {
+  const A = S.admin; const box = $('#ex-lista'); if (!A || !box) return;
+  const todos = existenciasCalc(A); const l = filtrarExistencias(todos);
+  box.innerHTML = l.length ? l.map(filaExistencia).join('') : `<div class="empty">${S.ex.filtro === 'cero' && !S.ex.q ? 'Nada en cero aquí.' : 'Sin resultados'}</div>`;
+  const c = $('#ex-cuenta'); if (c) c.textContent = `${l.length} de ${todos.length} productos`;
+}
+function vistaExistencias(A) {
+  const todos = existenciasCalc(A);
+  const con = todos.filter((x) => x.total > 0).length; const cero = todos.length - con;
+  const cats = [...new Set(todos.map((x) => x.p.categoria))];
+  setTimeout(pintarExistencias, 0);
+  return `<div class="row between"><h2 style="font-size:20px">Existencias</h2><button class="btn" data-act="ex-actualizar">Actualizar</button></div>
+    <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px">
+      ${[['Productos', todos.length, 'var(--ink)'], ['Con existencia', con, 'var(--green)'], ['En cero', cero, 'var(--red)']].map(([t, n, col]) => `<div class="card pad" style="gap:2px;display:flex;flex-direction:column"><span class="label">${t}</span><b class="num" style="font-size:28px;color:${col}">${n}</b></div>`).join('')}
+    </div>
+    <div class="search-wrap">${ico('scan')}<input id="ex-buscar" class="search" type="text" placeholder="Busca por nombre o código…" value="${esc(S.ex.q)}" autocomplete="off"></div>
+    <div class="row" style="gap:6px;flex-wrap:wrap">${[['todos', 'Todos'], ['cero', `En cero (${cero})`], ['con', `Con existencia (${con})`]].map(([v, l]) => `<button class="chip ${S.ex.filtro === v ? 'on' : ''}" data-exfiltro="${v}">${l}</button>`).join('')}</div>
+    <div style="display:flex;gap:8px;overflow-x:auto;padding-bottom:4px"><button class="chip ${!S.ex.cat ? 'on' : ''}" data-excat="" style="flex-shrink:0">Todas</button>${cats.map((c) => `<button class="chip ${S.ex.cat === c ? 'on' : ''}" data-excat="${esc(c)}" style="flex-shrink:0">${esc(c)}</button>`).join('')}</div>
+    <span class="small muted" id="ex-cuenta" style="font-weight:700"></span>
+    <div class="card" id="ex-lista" style="overflow:hidden"><div class="empty">Cargando…</div></div>
+    <p class="small muted" style="margin:0;font-weight:600">Las latas sueltas suman también las que vienen en paquetes cerrados. Para corregir una existencia, usa la pestaña Productos.</p>`;
 }
 
 async function cargarBitacora() {
@@ -1402,6 +1472,8 @@ document.addEventListener('click', async (ev) => {
   }
   if (d.tipoCierre) { CAMBIO = { paso: 1, tipo: d.tipoCierre }; return render(); }
   if (d.admintab) { S.adminTab = d.admintab; return render(); }
+  if (d.exfiltro) { S.ex.filtro = d.exfiltro; return render(); }
+  if (d.excat !== undefined) { S.ex.cat = d.excat; return render(); }
   if (d.entrada) return verEntrada(d.entrada);
   if (d.verfoto) return verFoto(ev.target.src, 'Ticket');
   if (d.tmarcar) return marcarTarea(d.tmarcar);
@@ -1497,6 +1569,7 @@ document.addEventListener('click', async (ev) => {
     case 'usuario-nuevo': return formUsuario(null);
     case 'producto-nuevo': return formProducto(null);
     case 'importar': return importar();
+    case 'ex-actualizar': S.admin = null; return render();
     case 'dispositivo-nuevo': {
       const r = await pedirTexto('Autorizar dispositivo', 'Nombre (ej. "Celular de Socio 2")'); if (!r) return;
       try {
@@ -1585,6 +1658,7 @@ document.addEventListener('input', (ev) => {
     return;
   }
   if (ev.target.classList && ev.target.classList.contains('cinput')) return programarGuardado(ev.target.dataset.cid, ev.target.value);
+  if (ev.target.id === 'ex-buscar') { S.ex.q = ev.target.value; return pintarExistencias(); }
   if (ev.target.id === 'ct-buscar') {
     CT.q = ev.target.value; const box = $('#ct-lista'); if (!box) return;
     const l = productosConteo(); box.innerHTML = l.length ? l.map(filaConteo).join('') : '<div class="empty">Sin resultados</div>'; return;
