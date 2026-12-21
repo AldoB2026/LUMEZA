@@ -121,6 +121,7 @@ const S = {
   vista: 'caja',
   estado: null,                       // pos_estado
   productos: store.get('productos', []),
+  promos: store.get('promos', []),      // promociones por grupo activas (cubetas)
   ticket: [],                          // [{tipo, producto_id, nombre, precio, cantidad} | {tipo:'descuento', solicitud_id, monto, motivo}]
   filtro: '', categoria: '__rapidos',
   online: true,
@@ -247,6 +248,7 @@ async function refrescar(conProductos = false) {
     S.estado = await api('pos_estado', { p_token: S.sesion.token });
     if (conProductos || !S.productos.length) {
       S.productos = await api('pos_productos', { p_token: S.sesion.token }); store.set('productos', S.productos);
+      try { S.promos = await api('pos_promos', { p_token: S.sesion.token }); store.set('promos', S.promos); } catch {}
     }
   } catch (e) { if (!(e instanceof SinRed)) showErr(e); }
   render();
@@ -414,7 +416,8 @@ function vistaCaja() {
     </section>
     <div class="cuerpo">
       <section class="izq">
-        <div class="search-wrap">${ico('scan')}<input id="buscar" class="search" type="text" placeholder="Escanea o busca un producto…" aria-label="Escanea o busca un producto" value="${esc(S.filtro)}" autocomplete="off"></div>
+        <div class="search-wrap">${ico('scan')}<input id="buscar" class="search" type="text" placeholder="Escanea o busca un producto…" aria-label="Escanea o busca un producto" value="${esc(S.filtro)}" autocomplete="off" style="padding-right:118px">
+          <button class="btn" data-act="caja-camara" style="position:absolute;right:8px;top:50%;transform:translateY(-50%);min-height:40px;padding:0 12px">${ico('scan')}Cámara</button></div>
         ${av ? `<div class="avisos">${av}</div>` : ''}
         <div class="izq-scroll">
           <div class="bloques" role="group" aria-label="Categorías">${bloquesCategorias()}</div>
@@ -425,6 +428,7 @@ function vistaCaja() {
           <button class="accion" data-act="retiro">${ico('retiro')}Retiro o gasto</button>
           <button class="accion" data-act="cajon">${ico('cajon')}Abrir cajón</button>
           <button class="accion" data-act="mis-ventas">${ico('recibo')}Ventas del turno</button>
+          <button class="accion" data-act="abono-cliente">${ico('cash')}Abono de cliente</button>
         </div>
       </section>
       <aside class="ticket" aria-label="Venta actual">${panelTicket()}</aside>
@@ -435,9 +439,9 @@ function vistaCaja() {
 function avisosSolicitudes() {
   const s = (S.estado.solicitudes || []).filter((x) => ['pendiente', 'aprobada'].includes(x.estado) || (x.estado === 'rechazada' && Date.now() - new Date(x.creado_en) < 30 * 60000));
   if (!s.length) return '';
-  const nombre = { cancelacion: 'Cancelación', descuento: 'Descuento', retiro: 'Retiro', gasto: 'Gasto' };
+  const nombre = { cancelacion: 'Cancelación', descuento: 'Descuento', retiro: 'Retiro', gasto: 'Gasto', devolucion: 'Devolución' };
   return s.map((x) => {
-    const que = `${nombre[x.tipo]} ${x.tipo === 'cancelacion' ? 'del ticket #' + x.datos.venta_id : 'de ' + mxn(x.datos.monto)}`;
+    const que = `${nombre[x.tipo]} ${x.tipo === 'cancelacion' ? 'del ticket #' + x.datos.venta_id : x.tipo === 'devolucion' ? 'del ticket #' + x.datos.venta_id + ' por ' + mxn(x.datos.monto) : 'de ' + mxn(x.datos.monto)}`;
     if (x.estado === 'pendiente') return `<div class="alert aviso"><b>Esperando autorización: ${que}</b><span>${esc(x.motivo)}</span>
       <div class="row" style="margin-top:8px"><button class="btn" data-act="autorizar-pin" data-id="${x.id}">Dueño presente: autorizar con PIN</button></div></div>`;
     if (x.estado === 'aprobada') return `<div class="alert ok"><b>Autorizado: ${que}</b>${x.tipo === 'descuento' ? `<span>Se aplicará en la venta actual.</span>
@@ -475,12 +479,44 @@ function botonesProductos() {
   return l.map((p) => {
     const n = S.ticket.filter((x) => x.producto_id === p.id && x.tipo === 'producto').reduce((a, x) => a + x.cantidad, 0);
     const c = colorCat(p.categoria);
-    return `<button class="qb" data-add="${p.id}" style="${n ? `box-shadow:inset 0 0 0 3px ${c}` : ''}"><b>${esc(p.nombre)}</b>
-      <div class="pie"><span class="precio">${mxn(p.precio)}</span>${n ? `<em style="background:${c}">×${n}</em>` : ''}</div></button>`;
+    const tier = (p.precios || [])[0];
+    return `<button class="qb" data-add="${p.id}" style="${n ? `box-shadow:inset 0 0 0 3px ${c}` : ''}">${p.foto_url ? `<img src="${esc(p.foto_url)}" alt="" loading="lazy" style="width:100%;height:82px;object-fit:contain;border-radius:12px;background:var(--soft)">` : ''}<b>${esc(p.nombre)}</b>
+      <div class="pie"><span class="precio">${mxn(p.precio)}</span>${n ? `<em style="background:${c}">×${n}</em>` : ''}</div>${tier ? `<span class="small muted" style="font-weight:700">${Number(tier.desde)} o más: ${mxn(tier.precio)} c/u</span>` : ''}</button>`;
   }).join('');
 }
+// Precio de una pieza según la cantidad (igual que en la base)
+function precioDe(l) {
+  if (l.tipo === 'canje_envase') return 0;
+  if (l.tipo !== 'producto') return Number(l.precio);
+  const p = S.productos.find((x) => x.id === l.producto_id);
+  const t = ((p && p.precios) || []).filter((x) => Number(x.desde) <= l.cantidad).sort((a, b) => b.desde - a.desde)[0];
+  return t ? Number(t.precio) : Number(l.precio);
+}
+function importeDe(l) { return Math.round((l.tipo === 'devolucion_envase' ? -1 : 1) * precioDe(l) * l.cantidad * 100) / 100; }
+// Promociones por grupo (cubetas): mismas reglas que la base, usa primero las piezas más caras
+function promosTicket() {
+  const promos = (S.promos || []).filter((x) => x.activo !== false).slice().sort((a, b) => b.cantidad - a.cantidad || a.precio - b.precio);
+  const usados = {}; const out = [];
+  const prod = S.ticket.map((l, i) => ({ l, i })).filter((x) => x.l.tipo === 'producto');
+  for (const pr of promos) {
+    const set = new Set(pr.productos || []);
+    const el = prod.filter((x) => set.has(x.l.producto_id));
+    const libres = el.reduce((a, x) => a + x.l.cantidad - (usados[x.i] || 0), 0);
+    const k = Math.floor(libres / pr.cantidad); if (k < 1) continue;
+    let quedan = k * pr.cantidad; let regular = 0;
+    for (const x of el.slice().sort((a, b) => precioDe(b.l) - precioDe(a.l) || a.i - b.i)) {
+      if (quedan <= 0) break;
+      const toma = Math.min(x.l.cantidad - (usados[x.i] || 0), quedan); if (toma <= 0) continue;
+      regular += toma * precioDe(x.l); usados[x.i] = (usados[x.i] || 0) + toma; quedan -= toma;
+    }
+    const d = Math.round((regular - k * Number(pr.precio)) * 100) / 100;
+    if (d > 0) out.push({ nombre: pr.nombre, k, monto: d });
+  }
+  return out;
+}
 function totalTicket() {
-  return S.ticket.reduce((s, l) => s + (l.tipo === 'descuento' ? -l.monto : (l.tipo === 'devolucion_envase' ? -1 : 1) * l.precio * l.cantidad), 0);
+  const base = S.ticket.reduce((s, l) => s + (l.tipo === 'descuento' ? -l.monto : importeDe(l)), 0);
+  return Math.round((base - promosTicket().reduce((a, x) => a + x.monto, 0)) * 100) / 100;
 }
 function panelTicket() {
   const tot = totalTicket(); const hay = S.ticket.length > 0;
@@ -488,23 +524,38 @@ function panelTicket() {
     if (l.tipo === 'descuento') return `<div class="linea"><div><div class="nom">Descuento autorizado</div><div class="sub">${esc(l.motivo)}</div></div><div class="imp">${mxn(-l.monto)}</div>
       <div class="ctl"><span></span><button class="quitar" data-quitar="${i}">${ico('x')}Quitar</button></div></div>`;
     const dev = l.tipo === 'devolucion_envase';
-    return `<div class="linea ${S.flash === i ? 'flash' : ''}"><div><div class="nom">${esc(l.nombre)}</div><div class="sub ${dev ? 'dev' : ''}">${dev ? 'Devolución de envase · ' : ''}${mxn(l.precio)} c/u</div></div>
-      <div class="imp">${mxn((dev ? -1 : 1) * l.precio * l.cantidad)}</div>
+    const etq = { devolucion_envase: 'Devolución de envase · ', deposito_envase: 'Depósito de envase · ', canje_envase: 'Trae envase vacío · ' }[l.tipo] || '';
+    const pu = precioDe(l);
+    return `<div class="linea ${S.flash === i ? 'flash' : ''}"><div><div class="nom">${esc(l.nombre)}</div><div class="sub ${dev ? 'dev' : ''}">${etq}${mxn(pu)} c/u${l.tipo === 'producto' && pu < Number(l.precio) ? ' · precio por cantidad' : ''}</div></div>
+      <div class="imp">${mxn(importeDe(l))}</div>
       <div class="ctl"><span class="qty"><button data-menos="${i}" aria-label="Uno menos">−</button><b>${l.cantidad}</b><button data-mas="${i}" aria-label="Uno más">+</button></span>
       <button class="quitar" data-quitar="${i}" aria-label="Quitar ${esc(l.nombre)}">${ico('x')}Quitar</button></div></div>`;
-  }).join('');
+  }).join('') + promosTicket().map((x) => `<div class="linea"><div><div class="nom">Promo: ${esc(x.nombre)}${x.k > 1 ? ` ×${x.k}` : ''}</div><div class="sub">Se aplica sola</div></div><div class="imp">${mxn(-x.monto)}</div><div class="ctl"><span></span><span></span></div></div>`).join('');
   return `<div class="ticket-h"><h2>Ticket</h2>${hay ? `<button class="vaciar" data-act="vaciar">Vaciar</button>` : `<span class="small muted" style="font-weight:700">${esc(S.sesion.usuario.nombre)}</span>`}</div>
-    ${hay ? `<div class="lineas">${lineas}</div>` : `<div class="ticket-vacio"><div class="marco">${ico('scan')}</div><b style="color:var(--ink);font-size:16px">Listo para vender</b><span class="small">Escanea un código o toca un producto.</span></div>`}
+    ${hay ? `<div class="lineas">${lineas}</div>` : `<div class="ticket-vacio"><div class="marco">${ico('scan')}</div><b style="color:var(--ink);font-size:16px">Listo para vender</b><span class="small">Escanea un código o toca un producto.</span>${S.ultimaVenta ? `<button class="btn" data-act="ticket-ultima" style="margin-top:10px">${ico('recibo')}Ticket de la venta #${S.ultimaVenta.folio}</button>` : ''}</div>`}
     <div class="ticket-f">
-      <div class="pagos"><button data-pagar="tarjeta" ${hay && tot > 0 ? '' : 'disabled'}>Tarjeta</button><button data-pagar="transferencia" ${hay && tot > 0 ? '' : 'disabled'}>Transferencia</button></div>
+      <div class="pagos"><button data-pagar="tarjeta" ${hay && tot > 0 ? '' : 'disabled'}>Tarjeta</button><button data-pagar="transferencia" ${hay && tot > 0 ? '' : 'disabled'}>Transferencia</button>
+        <button data-pagar="mixto" ${hay && tot > 0 ? '' : 'disabled'}>Pago mixto</button><button data-pagar="fiado" ${hay && tot > 0 ? '' : 'disabled'}>Fiado</button></div>
       <div class="extras"><button data-act="pedir-cancelacion">Cancelar ticket</button><button data-act="devolver-producto">Devolver producto</button><button data-act="pedir-descuento">Pedir descuento</button></div>
     </div>`;
 }
 
+// ¿Se puede vender alcohol a esta hora? (la base lo vuelve a revisar al cobrar)
+function alcoholBloqueado(p) {
+  const a = S.estado && S.estado.negocio && S.estado.negocio.config && S.estado.negocio.config.alcohol;
+  if (!a || !a.activo || !a.desde || !a.hasta || a.desde === a.hasta) return null;
+  if (!(a.categorias || ['Cerveza', 'Vinos y licores', 'Coolers y preparados']).includes(p.categoria)) return null;
+  const n = new Date(); const h = String(n.getHours()).padStart(2, '0') + ':' + String(n.getMinutes()).padStart(2, '0');
+  const ok = a.desde < a.hasta ? h >= a.desde && h < a.hasta : h >= a.desde || h < a.hasta;
+  return ok ? null : `No se puede vender alcohol a esta hora. El horario es de ${a.desde} a ${a.hasta}.`;
+}
 function agregar(id, tipo = 'producto') {
   const p = S.productos.find((x) => x.id === id); if (!p) return;
+  if (tipo === 'producto') { const b = alcoholBloqueado(p); if (b) return toast(b, true); }
   const l = S.ticket.find((x) => x.producto_id === id && x.tipo === tipo);
+  const nueva = !l;
   if (l) l.cantidad += 1; else S.ticket.push({ tipo, producto_id: id, nombre: p.nombre, precio: Number(p.precio), cantidad: 1 });
+  if (tipo === 'producto' && p.envase_id && nueva) setTimeout(() => preguntarEnvase(p), 0);
   S.flash = S.ticket.findIndex((x) => x.producto_id === id && x.tipo === tipo);
   S.ultimo = { nombre: p.nombre, precio: Number(p.precio) * (tipo === 'devolucion_envase' ? -1 : 1) };
   S.filtro = ''; render(); S.flash = null;
@@ -512,23 +563,108 @@ function agregar(id, tipo = 'producto') {
 
 async function pagar(metodo) {
   const tot = Math.round(totalTicket() * 100) / 100;
+  let pagos = null; let cliente = null;
   if (metodo === 'efectivo' && tot > 0) {
     const recibido = await pedirRecibido(tot); if (recibido == null) return;
   }
+  if (metodo === 'mixto') { pagos = await pedirMixto(tot); if (!pagos) return; }
+  if (metodo === 'fiado') { cliente = await elegirCliente(tot); if (!cliente) return; }
   const venta = {
     p_client_uuid: uuid(), p_metodo: metodo, p_creado_cliente: new Date().toISOString(),
     p_lineas: S.ticket.map((l) => (l.tipo === 'descuento' ? { tipo: 'descuento', solicitud_id: l.solicitud_id } : { tipo: l.tipo, producto_id: l.producto_id, cantidad: l.cantidad })),
   };
+  if (pagos) venta.p_pagos = pagos;
+  if (cliente) venta.p_cliente = cliente.id;
+  // Para volver a mostrar el ticket después
+  const copia = {
+    creado_en: venta.p_creado_cliente, metodo, pagos, cliente: cliente && cliente.nombre,
+    lineas: S.ticket.map((l) => (l.tipo === 'descuento' ? { descripcion: 'Descuento: ' + l.motivo, cantidad: 1, importe: -l.monto }
+      : { descripcion: l.nombre, cantidad: l.cantidad, importe: importeDe(l), tipo: l.tipo }))
+      .concat(promosTicket().map((x) => ({ descripcion: 'Promo: ' + x.nombre, cantidad: x.k, importe: -x.monto }))),
+  };
   try {
     const r = await api('pos_registrar_venta', { ...venta, p_token: S.sesion.token });
     toast(`Venta registrada · Ticket #${r.folio} · ${mxn(r.total)}`);
+    S.ultimaVenta = { ...copia, folio: r.folio, total: r.total };
   } catch (e) {
+    if (e instanceof SinRed && metodo === 'fiado') return toast('Sin internet no se puede fiar. Cobra de otra forma o espera la señal.', true);
     if (e instanceof SinRed && !venta.p_lineas.some((l) => l.tipo === 'descuento')) {
-      cola.agregar(venta); toast('Sin internet: la venta se guardó y se enviará sola.');
+      cola.agregar(venta); toast('Sin internet: la venta se guardó y se enviará sola.'); S.ultimaVenta = null;
     } else return showErr(e);
   }
   S.ticket = []; S.ultimo = null; refrescar();
 }
+
+// Pago mixto: parte en efectivo, parte con tarjeta o transferencia
+function pedirMixto(total) {
+  return new Promise((resolve) => {
+    modal(`<h2>Pago mixto</h2><div class="row between"><span class="muted">Total</span><span class="disp" style="font-size:28px;font-weight:700">${mxn(total)}</span></div>
+      <label class="field">Efectivo<input id="mx-ef" type="number" min="0" step="0.5" inputmode="decimal" value=""></label>
+      <label class="field">Tarjeta<input id="mx-ta" type="number" min="0" step="0.5" inputmode="decimal" value=""></label>
+      <label class="field">Transferencia<input id="mx-tr" type="number" min="0" step="0.5" inputmode="decimal" value=""></label>
+      <div class="row between"><span class="muted">Falta</span><span id="mx-falta" class="disp" style="font-size:24px;font-weight:700">${mxn(total)}</span></div>
+      <div class="row"><button class="btn" id="mx-no">Regresar</button><button class="btn primary big" id="mx-si" style="flex-grow:1" disabled>Confirmar cobro</button></div>`);
+    const v = (id) => Math.max(0, Number($(id).value) || 0);
+    const upd = () => { const f = Math.round((total - v('#mx-ef') - v('#mx-ta') - v('#mx-tr')) * 100) / 100; $('#mx-falta').textContent = f < 0 ? 'Sobra ' + mxn(-f) : mxn(f); $('#mx-si').disabled = f !== 0; };
+    ['#mx-ef', '#mx-ta', '#mx-tr'].forEach((id) => ($(id).oninput = upd)); $('#mx-ef').focus();
+    $('#mx-no').onclick = () => { cerrarModal(); resolve(null); };
+    $('#mx-si').onclick = () => { const r = { efectivo: v('#mx-ef'), tarjeta: v('#mx-ta'), transferencia: v('#mx-tr') }; cerrarModal(); resolve(r); };
+  });
+}
+
+// Fiado: elegir el cliente (debe tener crédito disponible)
+async function elegirCliente(total, { abono = false } = {}) {
+  let L;
+  try { L = await api('pos_clientes', { p_token: S.sesion.token }); } catch (e) { showErr(e); return null; }
+  L = L.filter((c) => c.activo && (abono ? Number(c.saldo) > 0 : true));
+  if (!L.length) { toast(abono ? 'Nadie tiene saldo por pagar.' : 'No hay clientes con crédito. Un dueño los da de alta en Administración › Clientes.', true); return null; }
+  return new Promise((resolve) => {
+    modal(`<h2>${abono ? 'Abono de cliente' : 'Fiar ' + mxn(total)}</h2>
+      <div class="stack" style="gap:6px;max-height:55vh;overflow:auto">${L.map((c) => {
+        const alcanza = abono || Number(c.disponible) >= total;
+        return `<button class="btn" data-cli="${c.id}" ${alcanza ? '' : 'disabled'} style="justify-content:space-between;min-height:56px"><b>${esc(c.nombre)}</b>
+          <span class="small" style="font-weight:700">${abono ? 'Debe ' + mxn(c.saldo) : 'Le quedan ' + mxn(c.disponible)}</span></button>`;
+      }).join('')}</div>
+      <button class="btn" id="cli-no">Regresar</button>`);
+    $('#modal').querySelectorAll('[data-cli]').forEach((b) => (b.onclick = () => { cerrarModal(); resolve(L.find((c) => c.id === b.dataset.cli)); }));
+    $('#cli-no').onclick = () => { cerrarModal(); resolve(null); };
+  });
+}
+
+// Al agregar una retornable: ¿trae el envase vacío o se cobra el depósito?
+function preguntarEnvase(p) {
+  const e = S.productos.find((x) => x.id === p.envase_id); if (!e) return;
+  modal(`<h2>${esc(p.nombre)}</h2><p class="muted" style="margin:0;font-weight:600">Es retornable. ¿El cliente trae el envase vacío?</p>
+    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
+      <button class="btn big" id="env-si">Sí, trae envase</button><button class="btn big" id="env-no">No, cobrar depósito ${mxn(e.precio)}</button></div>
+    <button class="btn" data-act="cerrar">Ninguno</button>`);
+  $('#env-si').onclick = () => { cerrarModal(); agregar(e.id, 'canje_envase'); };
+  $('#env-no').onclick = () => { cerrarModal(); agregar(e.id, 'deposito_envase'); };
+}
+
+// Ticket para el cliente: por WhatsApp o impreso
+function textoTicket(v) {
+  const neg = (S.sesion.negocio && S.sesion.negocio.nombre) || 'Lumeza';
+  const metodo = { efectivo: 'Efectivo', tarjeta: 'Tarjeta', transferencia: 'Transferencia', mixto: 'Pago mixto', fiado: 'Fiado' }[v.metodo] || v.metodo;
+  const l = (v.lineas || []).filter((x) => Number(x.importe) !== 0 || x.tipo === 'canje_envase')
+    .map((x) => `${Number(x.cantidad)} x ${x.descripcion}  ${mxn(x.importe)}`);
+  const pag = v.metodo === 'mixto' && v.pagos ? Object.entries(v.pagos).filter(([, m]) => Number(m) > 0).map(([k, m]) => `  ${k}: ${mxn(m)}`) : [];
+  return [neg, `Ticket #${v.folio} · ${new Date(v.creado_en).toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}`, '',
+    ...l, '', `TOTAL ${mxn(v.total)}`, `Pago: ${metodo}${v.cliente ? ' · ' + v.cliente : ''}`, ...pag,
+    ...(Number(v.devuelto) > 0 ? [`Devuelto: ${mxn(v.devuelto)}`] : []), '', '¡Gracias por su compra!'].join('\n');
+}
+function verTicket(v) {
+  const t = textoTicket(v);
+  modal(`<h2>Ticket #${v.folio}</h2><pre style="white-space:pre-wrap;font:600 14px/1.5 ui-monospace,Menlo,monospace;background:var(--soft);border-radius:14px;padding:14px;margin:0;max-height:50vh;overflow:auto">${esc(t)}</pre>
+    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"><a class="btn" href="https://wa.me/?text=${encodeURIComponent(t)}" target="_blank" rel="noopener">Enviar por WhatsApp</a><button class="btn" id="tk-imp">Imprimir</button></div>
+    <button class="btn" data-act="cerrar">Cerrar</button>`);
+  $('#tk-imp').onclick = () => {
+    const w = window.open('', '_blank', 'width=380,height=600'); if (!w) return toast('Permite ventanas emergentes para imprimir.', true);
+    w.document.write(`<html><head><title>Ticket ${v.folio}</title><style>@page{size:58mm auto;margin:3mm}body{font:12px/1.4 monospace;margin:0;white-space:pre-wrap}</style></head><body>${esc(t)}</body></html>`);
+    w.document.close(); w.focus(); setTimeout(() => { w.print(); }, 250);
+  };
+}
+
 
 function pedirRecibido(total) {
   return new Promise((resolve) => {
@@ -553,8 +689,10 @@ async function verVentasTurno(paraCancelar = false) {
     const v = await api('pos_ventas_turno', { p_token: S.sesion.token });
     const filas = v.map((x) => `<tr><th scope="row">#${x.folio}</th><td>${hora(x.creado_en)}</td><td>${esc(x.metodo)}</td>
       <td class="r">${x.estado === 'cancelada' ? `<s>${mxn(x.total)}</s>` : mxn(x.total)}</td>
-      <td class="r">${paraCancelar && x.estado === 'pagada' ? `<button class="btn danger" style="min-height:36px;padding:6px 10px" data-cancelar="${x.folio}">Cancelar</button>` : (x.estado === 'cancelada' ? '<span class="small muted">Cancelada</span>' : '')}</td></tr>
-      <tr><td colspan="5" class="small muted" style="padding-top:0">${x.lineas.map((l) => `${l.cantidad} × ${esc(l.descripcion)}`).join(' · ')}</td></tr>`).join('');
+      <td class="r">${paraCancelar && x.estado === 'pagada' ? `<button class="btn danger" style="min-height:36px;padding:6px 10px" data-cancelar="${x.folio}">Cancelar</button>` : (x.estado === 'cancelada' ? '<span class="small muted">Cancelada</span>'
+        : `<div class="row" style="gap:6px;justify-content:flex-end"><button class="btn" style="min-height:36px;padding:6px 10px" data-ticket="${x.folio}">Ticket</button><button class="btn" style="min-height:36px;padding:6px 10px" data-devolver="${x.folio}">Devolver</button></div>`)}</td></tr>
+      <tr><td colspan="5" class="small muted" style="padding-top:0">${x.lineas.map((l) => `${Number(l.cantidad)} × ${esc(l.descripcion)}`).join(' · ')}${Number(x.devuelto) > 0 ? ` · <b>devuelto ${mxn(x.devuelto)}</b>` : ''}${x.cliente ? ` · fiado a ${esc(x.cliente)}` : ''}</td></tr>`).join('');
+    S.ventasTurno = v;
     modal(`<h2>${paraCancelar ? '¿Qué ticket quieres cancelar?' : 'Ventas de tu turno'}</h2>${paraCancelar ? '<p class="muted" style="margin:0">Solo tickets de tu turno. Para una venta anterior usa Devolver producto.</p>' : ''}
       ${v.length ? `<table class="t"><thead><tr><th scope="col">Ticket</th><th scope="col">Hora</th><th scope="col">Pago</th><th scope="col" class="r">Total</th><th scope="col"><br></th></tr></thead><tbody>${filas}</tbody></table>` : '<div class="empty">Aún no hay ventas en este turno.</div>'}
       <button class="btn" data-act="cerrar">Cerrar</button>`);
@@ -597,7 +735,9 @@ async function elegirDevolucion(folio) {
       try { const r = await api('pos_devolver_producto', { p_token: S.sesion.token, p_venta: t.folio, p_producto: x.l.producto_id, p_cantidad: x.n, p_motivo: motivo }); total += Number(r.importe); }
       catch (e) { showErr(e); break; }
     }
-    if (total > 0) toast(t.metodo === 'efectivo' ? `Devolución registrada. Regresa ${mxn(total)} al cliente.` : `Devolución registrada por ${mxn(total)}. Regrésalo por ${t.metodo}.`);
+    // Mixto se regresa en efectivo; fiado se descuenta de la cuenta del cliente
+    const met = t.metodo === 'mixto' ? 'efectivo' : t.metodo;
+    if (total > 0) toast(met === 'efectivo' ? `Devolución registrada. Regresa ${mxn(total)} al cliente.` : met === 'fiado' ? `Devolución registrada: se descontaron ${mxn(total)} de la cuenta del cliente.` : `Devolución registrada por ${mxn(total)}. Regrésalo por ${met}.`);
     refrescar();
   };
 }
@@ -605,7 +745,7 @@ async function elegirDevolucion(folio) {
 async function solicitar(tipo, datos, motivo) {
   try {
     const r = await api('pos_solicitar', { p_token: S.sesion.token, p_tipo: tipo, p_datos: datos, p_motivo: motivo });
-    if (r && r.cancelada) toast(r.metodo === 'efectivo' ? `Ticket cancelado. Regresa ${mxn(r.total)} al cliente.` : 'Ticket cancelado. Los dueños reciben un aviso.');
+    if (r && r.cancelada) toast(Number(r.efectivo ?? (r.metodo === 'efectivo' ? r.total : 0)) > 0 ? `Ticket cancelado. Regresa ${mxn(r.efectivo ?? r.total)} en efectivo al cliente.` : r.metodo === 'fiado' ? 'Ticket cancelado: salió de la cuenta del cliente.' : 'Ticket cancelado. Los dueños reciben un aviso.');
     else toast('Solicitud enviada a los dueños');
     await refrescar();
   } catch (e) { showErr(e); }
@@ -645,6 +785,7 @@ function vistaCambio() {
     <h1 style="font-size:22px">Resultado del turno</h1>
     <div class="kv"><span class="muted">Fondo inicial</span><span class="r">${mxn(r.fondo_inicial)}</span>
       <span class="muted">+ Ventas en efectivo</span><span class="r">${mxn(r.ventas_efectivo)}</span>
+      ${Number(r.abonos) > 0 ? `<span class="muted">+ Abonos de clientes</span><span class="r">${mxn(r.abonos)}</span>` : ''}
       <span class="muted">− Retiros y gastos</span><span class="r">${mxn(r.retiros_gastos)}</span>
       ${Number(r.devoluciones) ? `<span class="muted">− Devoluciones en efectivo</span><span class="r">${mxn(r.devoluciones)}</span>` : ''}
       <b>Debería haber</b><b class="r">${mxn(r.esperado)}</b><b>Se contó</b><b class="r">${mxn(r.contado)}</b></div>
@@ -685,10 +826,10 @@ function vistaTablero() {
   const T = S.tablero;
   if (!T) { cargarTablero(); return barraSuperior() + `<div class="empty">Cargando tablero…</div>`; }
   const t = T.turno;
-  const nombreTipo = { cancelacion: 'Cancelación', descuento: 'Descuento', retiro: 'Retiro', gasto: 'Gasto' };
+  const nombreTipo = { cancelacion: 'Cancelación', descuento: 'Descuento', retiro: 'Retiro', gasto: 'Gasto', devolucion: 'Devolución' };
   const pend = T.pendientes.map((s) => `<div class="solic">
       <div class="row" style="gap:8px"><span class="badge" style="background:var(--coral)">Por autorizar</span><span class="small muted" style="font-weight:700">${hora(s.creado_en)}</span></div>
-      <div class="stack" style="gap:2px"><b style="font-size:16px">${nombreTipo[s.tipo]} ${s.tipo === 'cancelacion' ? `del ticket #${s.datos.venta_id} · ${mxn(s.datos.total)}` : 'de ' + mxn(s.datos.monto)}</b>
+      <div class="stack" style="gap:2px"><b style="font-size:16px">${nombreTipo[s.tipo]} ${s.tipo === 'cancelacion' ? `del ticket #${s.datos.venta_id} · ${mxn(s.datos.total)}` : s.tipo === 'devolucion' ? `del ticket #${s.datos.venta_id} · ${mxn(s.datos.monto)}${(s.datos.lineas || []).length ? ' · ' + s.datos.lineas.map((l) => `${Number(l.cantidad)} × ${esc(l.descripcion || '')}`).join(', ') : ''}` : 'de ' + mxn(s.datos.monto)}</b>
       <span class="small muted" style="font-weight:600">${esc(s.solicito)} · “${esc(s.motivo)}”</span></div>
       ${s.puedo_aprobar ? `<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px"><button class="btn outline" data-resolver="${s.id}" data-ok="0">Rechazar</button><button class="btn dark" data-resolver="${s.id}" data-ok="1">Aprobar</button></div>`
         : `<span class="small muted" style="font-weight:600">La pediste tú: la debe aprobar el otro dueño.</span>`}</div>`).join('');
@@ -702,7 +843,7 @@ function vistaTablero() {
         ${t ? `<span class="label" style="color:var(--ink)">Efectivo esperado en caja</span>
           <div class="big">${mxn(t.efectivo_esperado)}</div>
           <span style="font-weight:700">${esc(t.cajero)} · desde ${hora(t.abierto_en)}${t.estado === 'entregando' ? ' · entregando turno' : ''}</span>
-          <div class="mini"><div>Fondo<b>${mxn(t.fondo_inicial)}</b></div><div>Efectivo<b>+${mxn(t.ventas_efectivo)}</b></div><div>Retiros y devol.<b>−${mxn(Number(t.retiros_gastos) + Number(t.devoluciones || 0))}</b></div></div>`
+          <div class="mini"><div>Fondo<b>${mxn(t.fondo_inicial)}</b></div><div>Efectivo<b>+${mxn(Number(t.ventas_efectivo) + Number(t.abonos || 0))}</b></div><div>Retiros y devol.<b>−${mxn(Number(t.retiros_gastos) + Number(t.devoluciones || 0))}</b></div></div>`
         : `<span class="label" style="color:var(--ink)">Caja</span><div class="big" style="font-size:38px">Cerrada</div><span style="font-weight:700">El siguiente turno contará el fondo al abrir.</span>`}
       </div>
       ${pend ? `<div class="stack" style="gap:10px">${pend}</div>` : ''}
@@ -710,6 +851,7 @@ function vistaTablero() {
         <div class="tile"><span class="small muted">Ventas de hoy</span><span class="v">${mxn(T.hoy.total)}</span><span class="small muted">${T.hoy.tickets} tickets</span></div>
         <div class="tile"><span class="small muted">En efectivo</span><span class="v">${mxn(T.hoy.efectivo)}</span></div>
         <div class="tile"><span class="small muted">Tarjeta y transferencia</span><span class="v">${mxn(Number(T.hoy.tarjeta) + Number(T.hoy.transferencia))}</span></div>
+        ${Number(T.hoy.fiado) > 0 || Number(T.fiado_saldo) > 0 ? `<div class="tile"><span class="small muted">Fiado</span><span class="v">${mxn(Math.max(0, Number(T.fiado_saldo)))}</span><span class="small muted">te deben · hoy se fió ${mxn(T.hoy.fiado)}</span></div>` : ''}
         ${T.vimo_hoy ? `<div class="tile"><span class="small muted">Pedidos de Vimo</span><span class="v">${mxn(T.vimo_hoy.total)}</span><span class="small muted">${T.vimo_hoy.pedidos} ${Number(T.vimo_hoy.pedidos) === 1 ? 'pedido' : 'pedidos'} · no entran a la caja</span></div>` : ''}
         <div class="tile" style="background:var(--rosa)"><span class="small">Faltante del mes</span><span class="v">${faltMes ? '−' + mxn(faltMes) : mxn(0)}</span><span class="small">${T.hoy.canceladas} ${Number(T.hoy.canceladas) === 1 ? 'cancelación' : 'cancelaciones'} hoy</span></div>
       </div>
@@ -1226,7 +1368,7 @@ async function cargarAdmin() {
 function vistaAdmin() {
   const A = S.admin;
   if (!A) { cargarAdmin(); return barraSuperior() + `<div class="empty">Cargando…</div>`; }
-  const tabs = [['usuarios', 'Usuarios'], ['faltantes', 'Faltantes'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
+  const tabs = [['usuarios', 'Usuarios'], ['faltantes', 'Faltantes'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['reportes', 'Reportes'], ['pedido', 'Pedido sugerido'], ['promos', 'Promociones'], ['clientes', 'Clientes'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
   let cuerpo = '';
   if (S.adminTab === 'usuarios') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Usuarios</h2><button class="btn primary" data-act="usuario-nuevo">Agregar usuario</button></div>
@@ -1237,10 +1379,18 @@ function vistaAdmin() {
     cuerpo = vistaFaltantes();
   } else if (S.adminTab === 'existencias') {
     cuerpo = vistaExistencias(A);
+  } else if (S.adminTab === 'reportes') {
+    cuerpo = vistaReportes();
+  } else if (S.adminTab === 'pedido') {
+    cuerpo = vistaPedido();
+  } else if (S.adminTab === 'promos') {
+    cuerpo = vistaPromos();
+  } else if (S.adminTab === 'clientes') {
+    cuerpo = vistaClientes();
   } else if (S.adminTab === 'productos') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Productos (${A.productos.length})</h2><div class="row"><button class="btn" data-act="importar">Importar de Excel</button><button class="btn primary" data-act="producto-nuevo">Agregar producto</button></div></div>
       <div class="card" style="overflow-x:auto"><table class="t" style="min-width:880px"><thead><tr><th scope="col" style="width:25%">Producto</th><th scope="col" style="width:12%">Categoría</th><th scope="col" style="width:13%">Código</th><th scope="col" class="r" style="width:10%">Compra</th><th scope="col" class="r" style="width:10%">Venta</th><th scope="col" class="r" style="width:11%">Utilidad</th><th scope="col" class="r" style="width:9%">Existencia</th><th scope="col" style="width:10%"><br></th></tr></thead><tbody>
-      ${A.productos.map((p) => `<tr style="${p.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:500">${esc(p.nombre)}${p.es_envase ? ' <span class="small muted">(envase)</span>' : ''}${p.rapido ? ' <span class="small" style="color:var(--blue)">★</span>' : ''}${p.pieza_id ? ` <span class="small muted">(paquete de ${Number(p.piezas_por_paquete)})</span>` : ''}</th><td>${esc(p.categoria)}</td><td class="small">${esc(p.codigo_barras || '')}</td><td class="r">${celdaCompra(p)}</td><td class="r">${mxn(p.precio)}</td><td class="r">${celdaUtilidad(p)}</td><td class="r">${Number(p.existencia)}</td><td class="r"><button class="btn" data-editar-producto="${p.id}">Editar</button></td></tr>`).join('') || '<tr><td colspan="8"><div class="empty">Sin productos. Usa “Importar de Excel”.</div></td></tr>'}
+      ${A.productos.map((p) => `<tr style="${p.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:500">${esc(p.nombre)}${p.es_envase ? ' <span class="small muted">(envase)</span>' : ''}${p.rapido ? ' <span class="small" style="color:var(--blue)">★</span>' : ''}${p.pieza_id ? ` <span class="small muted">(paquete de ${Number(p.piezas_por_paquete)})</span>` : ''}</th><td>${esc(p.categoria)}</td><td class="small">${esc(p.codigo_barras || '')}</td><td class="r">${celdaCompra(p)}</td><td class="r">${mxn(p.precio)}</td><td class="r">${celdaUtilidad(p)}</td><td class="r" style="${p.minimo != null && Number(p.existencia) <= Number(p.minimo) ? 'color:var(--red);font-weight:800' : ''}">${Number(p.existencia)}${p.minimo != null ? `<br><span class="small muted">mín. ${Number(p.minimo)}</span>` : ''}</td><td class="r"><button class="btn" data-editar-producto="${p.id}">Editar</button></td></tr>`).join('') || '<tr><td colspan="8"><div class="empty">Sin productos. Usa “Importar de Excel”.</div></td></tr>'}
       </tbody></table></div>${(() => { const sc = A.productos.filter((p) => p.activo && !(Number(p.costo) > 0)).length, ab = A.productos.filter((p) => p.activo && Number(p.costo) > 0 && Number(p.costo) >= Number(p.precio)).length; return sc || ab ? `<p class="small muted" style="margin:0;font-weight:600">${sc ? `${sc} sin precio de compra capturado.` : ''}${sc && ab ? ' ' : ''}${ab ? `${ab} se venden en lo mismo o menos de lo que costaron (en rojo). La utilidad es por pieza: venta menos compra.` : ''}</p>` : ''; })()}`;
   } else if (S.adminTab === 'dispositivos') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Dispositivos autorizados</h2><button class="btn primary" data-act="dispositivo-nuevo">Autorizar uno nuevo</button></div>
@@ -1262,6 +1412,7 @@ function vistaAdmin() {
         <button class="btn primary" data-act="fijar-ubicacion">Fijar la ubicación aquí (estando en el negocio)</button>
         ${c.ubicacion ? '<button class="btn" data-act="quitar-ubicacion">Quitar la restricción</button>' : ''}
         <p class="small muted" style="margin:0">Hazlo desde tu celular, parado dentro del Modelorama. 150 m alcanza para la banqueta y la calle.</p></div>
+      ${tarjetaAlcohol(c)}
       <div class="card pad stack" style="max-width:520px"><h3>Mi PIN</h3><button class="btn" data-act="cambiar-pin">Cambiar mi PIN</button></div>`;
   } else {
     cuerpo = `<h2 style="font-size:20px">Bitácora (no se puede borrar)</h2><div id="bitacora" class="card"><div class="empty">Cargando…</div></div>`;
@@ -1404,6 +1555,11 @@ function resumenEvento(e) {
   if (e.tipo === 'pedido_vimo_regreso') return `Pedido ${d.folio || ''} cancelado: regresó al inventario`;
   if (e.tipo === 'paquete_abierto') return `${d.cantidad} × ${d.paquete} → ${d.piezas} ${d.pieza}`;
   if (e.tipo === 'paquete_definido') return `${d.paquete} trae ${d.piezas} ${d.pieza}`;
+  if (e.tipo === 'abono_cliente') return `${d.cliente} abonó ${mxn(d.monto)} (${d.metodo}) · debe ${mxn(d.saldo)}`;
+  if (e.tipo === 'cliente_guardado') return `${d.nombre} · límite ${mxn(d.limite)}`;
+  if (e.tipo === 'promo_guardada') return `${d.nombre}: ${d.cantidad} por ${mxn(d.precio)}${d.activo === false ? ' (apagada)' : ''}`;
+  if (e.tipo === 'precios_cantidad') return d.producto ? `${d.producto}` : '';
+  if (e.tipo === 'config_cambiada' && d.alcohol) return d.alcohol.activo ? `Alcohol de ${d.alcohol.desde} a ${d.alcohol.hasta}` : 'Horario de alcohol apagado';
   if (d.motivo) return d.motivo;
   if (d.monto) return mxn(d.monto);
   return '';
@@ -1442,6 +1598,7 @@ function formProducto(p) {
     <label class="row"><input type="checkbox" id="p-envase" ${p?.es_envase ? 'checked' : ''}> Es envase retornable (su precio es el depósito)</label>
     ${p ? `<label class="row"><input type="checkbox" id="p-activo" ${p.activo ? 'checked' : ''}> Activo (se vende)</label>` : ''}
     ${p ? bloquePaquete(p) : ''}
+    ${p ? bloqueExtra(p) : '<p class="small muted" style="margin:0">Después de guardarlo, edítalo para ponerle mínimo, proveedor, envase o precio por cantidad.</p>'}
     <p class="small muted" style="margin:0">Cambiar la existencia a mano queda registrado como ajuste en la bitácora.</p>
     <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="p-ok" style="flex-grow:1">Guardar</button></div>`);
   $('#p-ok').onclick = async () => {
@@ -1452,14 +1609,30 @@ function formProducto(p) {
     const pzSel = $('#p-pieza'); const pzNum = $('#p-piezas');
     const pieza = pzSel ? pzSel.value || null : undefined; const piezas = pzNum ? Number(pzNum.value) || null : null;
     if (pieza && !(piezas > 1)) return toast('Escribe cuántas piezas trae el paquete.', true);
+    const precios = p ? [...document.querySelectorAll('[data-tier]')].map((r) => ({ desde: Number(r.querySelector('.t-desde').value), precio: Number(r.querySelector('.t-precio').value) }))
+      .filter((t) => t.desde || t.precio).sort((a, b) => a.desde - b.desde) : [];
+    if (precios.some((t) => !(t.desde >= 2) || !(t.precio > 0) || t.precio >= Number(x.precio))) return toast('En precio por cantidad: desde 2 piezas y un precio menor al normal.', true);
     try {
       await api('pos_admin_guardar_productos', { p_token: S.sesion.token, p_lista: [x] });
       if (p && pieza !== undefined && (pieza !== (p.pieza_id || null) || (pieza && piezas !== Number(p.piezas_por_paquete)))) {
         await api('pos_admin_paquete', { p_token: S.sesion.token, p_paquete: p.id, p_pieza: pieza, p_piezas: pieza ? piezas : null });
       }
+      if (p) {
+        const mn = $('#p-minimo').value; const pv = $('#p-prov').value.trim(); const en = $('#p-envid').value || null;
+        if ((mn === '' ? null : Number(mn)) !== (p.minimo == null ? null : Number(p.minimo)) || pv !== (p.proveedor || '') || en !== (p.envase_id || null)) {
+          await api('pos_admin_producto_extra', { p_token: S.sesion.token, p_producto: p.id, p_minimo: mn === '' ? null : Number(mn), p_proveedor: pv || null, p_envase: en });
+        }
+        if (JSON.stringify(precios) !== JSON.stringify((p.precios || []).map((t) => ({ desde: Number(t.desde), precio: Number(t.precio) })))) {
+          await api('pos_admin_precios_cantidad', { p_token: S.sesion.token, p_producto: p.id, p_lista: precios });
+        }
+      }
       cerrarModal(); toast('Producto guardado'); cargarAdmin(); S.productos = [];
     } catch (e) { showErr(e); }
   };
+  const addT = $('#p-tier-add');
+  if (addT) addT.onclick = () => { $('#p-tiers').insertAdjacentHTML('beforeend', filaTier({ desde: '', precio: '' })); };
+  const tiers = $('#p-tiers');
+  if (tiers) tiers.onclick = (ev) => { const b = ev.target.closest('[data-tierx]'); if (b) b.closest('[data-tier]').remove(); };
   const ab = $('#p-abrir');
   if (ab) ab.onclick = async () => {
     if (!confirmarSimple(`¿Abrir 1 ${p.nombre}? Pasan ${Number(p.piezas_por_paquete)} piezas sueltas al inventario.`)) return;
@@ -1488,6 +1661,223 @@ function bloquePaquete(p) {
       <label class="field">Cuántas<input id="p-piezas" type="number" min="2" max="1000" step="1" inputmode="numeric" value="${p.piezas_por_paquete ? Number(p.piezas_por_paquete) : ''}"></label>
     </div>
     ${p.pieza_id && Number(p.existencia) >= 1 ? `<button class="btn" id="p-abrir" type="button">Abrir 1 paquete ahora</button>` : ''}</div>`;
+}
+
+function filaTier(t) {
+  return `<div class="row" data-tier style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 44px;gap:8px;align-items:end">
+    <label class="field">Desde (piezas)<input class="t-desde" type="number" min="2" step="1" inputmode="numeric" value="${t.desde === '' ? '' : Number(t.desde)}"></label>
+    <label class="field">Precio c/u<input class="t-precio" type="number" min="0" step="0.5" inputmode="decimal" value="${t.precio === '' ? '' : Number(t.precio)}"></label>
+    <button class="btn" type="button" data-tierx aria-label="Quitar" style="min-height:44px;padding:0">${ico('x')}</button></div>`;
+}
+// Mínimo para avisar, proveedor, envase retornable y precio por cantidad (mayoreo)
+function bloqueExtra(p) {
+  const todos = S.admin?.productos || [];
+  const envases = todos.filter((x) => x.es_envase && x.activo && x.id !== p.id);
+  const provs = [...new Set(todos.map((x) => x.proveedor).filter(Boolean))];
+  return `<div class="card pad stack" style="gap:8px;background:var(--soft);box-shadow:none"><b>Surtido</b>
+    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
+      <label class="field">Mínimo (avisa al llegar)<input id="p-minimo" type="number" min="0" step="1" inputmode="numeric" value="${p.minimo == null ? '' : Number(p.minimo)}"></label>
+      <label class="field">Proveedor<input id="p-prov" list="provs" maxlength="80" value="${esc(p.proveedor || '')}"><datalist id="provs">${provs.map((v) => `<option value="${esc(v)}">`).join('')}</datalist></label></div>
+    ${p.es_envase ? '<input id="p-envid" type="hidden" value="">' : `<label class="field">Envase retornable${envases.length ? '' : ' (primero da de alta el envase como producto)'}<select id="p-envid"><option value="">No usa envase</option>${envases.map((x) => `<option value="${x.id}" ${x.id === p.envase_id ? 'selected' : ''}>${esc(x.nombre)} · depósito ${mxn(x.precio)}</option>`).join('')}</select></label>`}
+    </div>
+    <div class="card pad stack" style="gap:8px;background:var(--soft);box-shadow:none"><b>Precio por cantidad (mayoreo)</b>
+    <span class="small muted" style="font-weight:600">Ej. desde 6 piezas a $20 c/u. Se aplica solo en la caja al llegar a esa cantidad.</span>
+    <div id="p-tiers" class="stack" style="gap:6px">${(p.precios || []).map(filaTier).join('')}</div>
+    <button class="btn" type="button" id="p-tier-add">Agregar precio por cantidad</button></div>`;
+}
+function tarjetaAlcohol(c) {
+  const a = c.alcohol || { activo: false, desde: '10:00', hasta: '22:00' };
+  const cats = [...new Set((S.admin?.productos || []).map((x) => x.categoria))].sort();
+  const sel = a.categorias || ['Cerveza', 'Vinos y licores', 'Coolers y preparados'];
+  return `<div class="card pad stack" style="max-width:520px"><h3>Horario para vender alcohol</h3>
+    <label class="row"><input type="checkbox" id="alc-on" ${a.activo ? 'checked' : ''}> La caja no deja cobrar alcohol fuera de este horario</label>
+    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
+      <label class="field">Desde<input id="alc-desde" type="time" value="${esc(a.desde || '10:00')}"></label>
+      <label class="field">Hasta<input id="alc-hasta" type="time" value="${esc(a.hasta || '22:00')}"></label></div>
+    <span class="label">Categorías que cuentan como alcohol</span>
+    <div class="row" style="flex-wrap:wrap;gap:6px">${cats.map((k) => `<label class="chip" style="gap:6px"><input type="checkbox" data-alccat="${esc(k)}" ${sel.includes(k) ? 'checked' : ''}> ${esc(k)}</label>`).join('')}</div>
+    <p class="small muted" style="margin:0">Revisa el horario que te marca el reglamento de tu municipio. Si el horario pasa de medianoche (por ejemplo 10:00 a 02:00), también funciona.</p>
+    <button class="btn primary" data-act="guardar-alcohol">Guardar horario</button></div>`;
+}
+
+// ---------- Reportes ----------
+const RP = { desde: null, hasta: null, data: null, cargando: false };
+const isoDia = (d) => { const z = new Date(d.getTime() - d.getTimezoneOffset() * 60000); return z.toISOString().slice(0, 10); };
+function rangoRapido(k) {
+  const h = new Date(); let d = new Date(h);
+  if (k === 'ayer') { d.setDate(h.getDate() - 1); return [isoDia(d), isoDia(d)]; }
+  if (k === 'semana') { d.setDate(h.getDate() - 6); return [isoDia(d), isoDia(h)]; }
+  if (k === 'mes') { d = new Date(h.getFullYear(), h.getMonth(), 1); return [isoDia(d), isoDia(h)]; }
+  if (k === 'mespasado') { const a = new Date(h.getFullYear(), h.getMonth() - 1, 1); const b = new Date(h.getFullYear(), h.getMonth(), 0); return [isoDia(a), isoDia(b)]; }
+  return [isoDia(h), isoDia(h)];
+}
+async function cargarReporte() {
+  if (!RP.desde) [RP.desde, RP.hasta] = rangoRapido('hoy');
+  RP.cargando = true;
+  try { RP.data = await api('pos_reporte', { p_token: S.sesion.token, p_desde: RP.desde, p_hasta: RP.hasta }); } catch (e) { showErr(e); }
+  RP.cargando = false; if (S.vista === 'admin' && S.adminTab === 'reportes') render();
+}
+function vistaReportes() {
+  if (!RP.desde) [RP.desde, RP.hasta] = rangoRapido('hoy');
+  if (!RP.data && !RP.cargando) setTimeout(cargarReporte, 0);
+  const R = RP.data; const r = R && R.resumen;
+  const tiles = r ? [['Ventas', mxn(r.ventas), `${r.tickets} tickets`], ['Ganancia', mxn(r.utilidad), Number(r.ventas) > 0 ? `${Math.round((Number(r.utilidad) / Number(r.ventas)) * 100)}% de lo vendido` : ''],
+    ['Costo de lo vendido', mxn(r.costo), ''], ['Efectivo', mxn(r.efectivo), ''], ['Tarjeta y transferencia', mxn(Number(r.tarjeta) + Number(r.transferencia)), ''],
+    ['Fiado', mxn(r.fiado), ''], ['Devoluciones', mxn(r.devoluciones), `${r.canceladas} cancelados`], ['Promos y descuentos', mxn(r.promos_descuentos), ''],
+    ...(Number(r.vimo_pedidos) > 0 ? [['Pedidos de Vimo', mxn(r.vimo_total), `${r.vimo_pedidos} pedidos · fuera de caja`]] : [])] : [];
+  const tabla = (cab, filas) => `<div class="card" style="overflow-x:auto"><table class="t"><thead><tr>${cab.map((c, i) => `<th scope="col" ${i ? 'class="r"' : ''}>${c}</th>`).join('')}</tr></thead><tbody>${filas || `<tr><td colspan="${cab.length}"><div class="empty">Sin ventas en estas fechas.</div></td></tr>`}</tbody></table></div>`;
+  return `<div class="row between"><h2 style="font-size:20px">Reportes</h2>${R ? '<button class="btn" data-act="reporte-excel">Descargar Excel</button>' : ''}</div>
+    <div class="row" style="gap:6px;flex-wrap:wrap">${[['hoy', 'Hoy'], ['ayer', 'Ayer'], ['semana', '7 días'], ['mes', 'Este mes'], ['mespasado', 'Mes pasado']].map(([k, l]) => `<button class="chip" data-rprango="${k}">${l}</button>`).join('')}</div>
+    <div class="row" style="gap:8px;flex-wrap:wrap;align-items:end"><label class="field">Desde<input id="rp-desde" type="date" value="${RP.desde}"></label><label class="field">Hasta<input id="rp-hasta" type="date" value="${RP.hasta}"></label><button class="btn primary" data-act="reporte-ver">Ver</button></div>
+    ${!R ? '<div class="empty">Cargando…</div>' : `
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px">${tiles.map(([t, v, s]) => `<div class="card pad" style="display:flex;flex-direction:column;gap:2px"><span class="label">${t}</span><b class="num" style="font-size:24px">${v}</b>${s ? `<span class="small muted" style="font-weight:600">${s}</span>` : ''}</div>`).join('')}</div>
+    ${Number(r.sin_costo) > 0 ? `<p class="small" style="margin:0;font-weight:700;color:var(--amber)">${r.sin_costo} productos vendidos no tienen costo: su ganancia se cuenta completa. Ponles costo en Productos.</p>` : ''}
+    <span class="label">Por día</span>${tabla(['Día', 'Tickets', 'Ventas'], R.por_dia.map((x) => `<tr><th scope="row">${new Date(x.dia + 'T12:00').toLocaleDateString('es-MX', { weekday: 'short', day: '2-digit', month: 'short' })}</th><td class="r">${x.tickets}</td><td class="r">${mxn(x.ventas)}</td></tr>`).join(''))}
+    <span class="label">Por categoría</span>${tabla(['Categoría', 'Piezas', 'Vendido', 'Ganancia'], R.por_categoria.map((x) => `<tr><th scope="row">${esc(x.categoria)}</th><td class="r">${fmtN(x.piezas)}</td><td class="r">${mxn(x.importe)}</td><td class="r">${mxn(x.utilidad)}</td></tr>`).join(''))}
+    <span class="label">Productos más vendidos</span>${tabla(['Producto', 'Piezas', 'Vendido', 'Ganancia'], R.por_producto.slice(0, 50).map((x) => `<tr><th scope="row" style="font-weight:600">${esc(x.producto)}</th><td class="r">${fmtN(x.piezas)}</td><td class="r">${mxn(x.importe)}</td><td class="r">${x.sin_costo ? '<span class="muted">sin costo</span>' : mxn(x.utilidad)}</td></tr>`).join(''))}
+    <span class="label">Por cajero</span>${tabla(['Cajero', 'Tickets', 'Ventas'], R.por_cajero.map((x) => `<tr><th scope="row">${esc(x.cajero)}</th><td class="r">${x.tickets}</td><td class="r">${mxn(x.ventas)}</td></tr>`).join(''))}`}`;
+}
+async function reporteExcel() {
+  const R = RP.data; if (!R) return;
+  try { await cargarSheetJS(); } catch (e) { return showErr(e); }
+  const X = window.XLSX; const wb = X.utils.book_new(); const r = R.resumen; const n = (v) => Number(v) || 0;
+  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([['Desde', R.desde], ['Hasta', R.hasta], [], ['Ventas', n(r.ventas)], ['Tickets', n(r.tickets)], ['Costo', n(r.costo)], ['Ganancia', n(r.utilidad)],
+    ['Efectivo', n(r.efectivo)], ['Tarjeta', n(r.tarjeta)], ['Transferencia', n(r.transferencia)], ['Fiado', n(r.fiado)], ['Devoluciones', n(r.devoluciones)], ['Cancelados', n(r.canceladas)], ['Promos y descuentos', n(r.promos_descuentos)], ['Pedidos de Vimo', n(r.vimo_total)]]), 'Resumen');
+  X.utils.book_append_sheet(wb, X.utils.json_to_sheet(R.por_dia.map((x) => ({ Dia: x.dia, Tickets: n(x.tickets), Ventas: n(x.ventas) }))), 'Por día');
+  X.utils.book_append_sheet(wb, X.utils.json_to_sheet(R.por_categoria.map((x) => ({ Categoria: x.categoria, Piezas: n(x.piezas), Vendido: n(x.importe), Ganancia: n(x.utilidad) }))), 'Por categoría');
+  X.utils.book_append_sheet(wb, X.utils.json_to_sheet(R.por_producto.map((x) => ({ Producto: x.producto, Piezas: n(x.piezas), Vendido: n(x.importe), Ganancia: n(x.utilidad), 'Sin costo': x.sin_costo ? 'sí' : '' }))), 'Productos');
+  X.utils.book_append_sheet(wb, X.utils.json_to_sheet(R.por_cajero.map((x) => ({ Cajero: x.cajero, Tickets: n(x.tickets), Ventas: n(x.ventas) }))), 'Por cajero');
+  X.writeFile(wb, `lumeza-reporte-${R.desde}-a-${R.hasta}.xlsx`);
+}
+
+// ---------- Pedido sugerido ----------
+const PS = { dias: 7, data: null, cargando: false };
+async function cargarPedido() {
+  PS.cargando = true;
+  try { PS.data = await api('pos_pedido_sugerido', { p_token: S.sesion.token, p_dias: PS.dias }); } catch (e) { showErr(e); }
+  PS.cargando = false; if (S.vista === 'admin' && S.adminTab === 'pedido') render();
+}
+function pedidoPorProveedor() {
+  const g = new Map();
+  for (const x of (PS.data || []).filter((y) => Number(y.sugerido) > 0)) { if (!g.has(x.proveedor)) g.set(x.proveedor, []); g.get(x.proveedor).push(x); }
+  return g;
+}
+function textoPedido(prov, l) { return [`Pedido para ${prov}`, ...l.map((x) => `${Number(x.sugerido)} x ${x.nombre}`)].join('\n'); }
+function vistaPedido() {
+  if (!PS.data && !PS.cargando) setTimeout(cargarPedido, 0);
+  const g = pedidoPorProveedor();
+  const bloques = [...g.entries()].map(([prov, l], i) => `<div class="card" style="overflow-x:auto"><div class="pad row between" style="border-bottom:1px solid var(--line)"><b>${esc(prov)} · ${l.length} productos</b>
+      <div class="row" style="gap:6px"><a class="btn" href="https://wa.me/?text=${encodeURIComponent(textoPedido(prov, l))}" target="_blank" rel="noopener">WhatsApp</a><button class="btn" data-pscopiar="${i}">Copiar</button></div></div>
+    <table class="t"><thead><tr><th scope="col">Producto</th><th scope="col" class="r">Hay</th><th scope="col" class="r">Mínimo</th><th scope="col" class="r">Vendido 14 días</th><th scope="col" class="r">Pedir</th></tr></thead><tbody>
+    ${l.map((x) => `<tr><th scope="row" style="font-weight:600">${esc(x.nombre)}</th><td class="r" style="${Number(x.disponible) <= 0 ? 'color:var(--red);font-weight:800' : ''}">${fmtN(x.disponible)}</td><td class="r">${x.minimo == null ? '—' : fmtN(x.minimo)}</td><td class="r">${fmtN(x.vendido_14d)}</td><td class="r"><b>${fmtN(x.sugerido)}</b></td></tr>`).join('')}</tbody></table></div>`).join('');
+  return `<div class="row between"><h2 style="font-size:20px">Pedido sugerido</h2><button class="btn" data-act="pedido-actualizar">Actualizar</button></div>
+    <p class="muted" style="margin:0;font-weight:600">Calcula lo que conviene pedir según lo que se vendió los últimos 14 días, lo que hay (latas en paquetes incluidas) y el mínimo de cada producto.</p>
+    <div class="row" style="gap:6px;flex-wrap:wrap"><span class="small muted" style="font-weight:700">Que alcance para</span>${[3, 7, 14].map((d) => `<button class="chip ${PS.dias === d ? 'on' : ''}" data-psdias="${d}">${d} días</button>`).join('')}</div>
+    ${!PS.data ? '<div class="empty">Cargando…</div>' : bloques || '<div class="empty">No hace falta pedir nada por ahora. Pon mínimos en Productos para que te avise antes.</div>'}`;
+}
+
+// ---------- Promociones ----------
+const PR = { data: null };
+async function cargarPromos() {
+  try { PR.data = await api('pos_promos', { p_token: S.sesion.token }); S.promos = PR.data.filter((x) => x.activo); store.set('promos', S.promos); } catch (e) { showErr(e); }
+  if (S.vista === 'admin' && S.adminTab === 'promos') render();
+}
+function vistaPromos() {
+  if (!PR.data) { setTimeout(cargarPromos, 0); return '<div class="empty">Cargando…</div>'; }
+  const prods = new Map((S.admin?.productos || []).map((p) => [p.id, p]));
+  return `<div class="row between"><h2 style="font-size:20px">Promociones</h2><button class="btn primary" data-act="promo-nueva">Agregar promoción</button></div>
+    <p class="muted" style="margin:0;font-weight:600">Para cubetas y combos: “6 cervezas de estas por $120”. Se pueden mezclar los productos de la lista. La caja la aplica sola cuando conviene.</p>
+    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col">Promoción</th><th scope="col" class="r">Piezas</th><th scope="col" class="r">Precio</th><th scope="col">Estado</th><th scope="col"><br></th></tr></thead><tbody>
+    ${PR.data.map((x) => `<tr style="${x.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:600">${esc(x.nombre)}<br><span class="small muted">${x.productos.map((id) => esc(prods.get(id)?.nombre || '')).filter(Boolean).slice(0, 4).join(', ')}${x.productos.length > 4 ? ` y ${x.productos.length - 4} más` : ''}</span></th>
+      <td class="r">${x.cantidad}</td><td class="r">${mxn(x.precio)}</td><td>${x.activo ? 'Activa' : '<span class="muted">Apagada</span>'}</td><td class="r"><button class="btn" data-promo="${x.id}">Editar</button></td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">Sin promociones.</div></td></tr>'}
+    </tbody></table></div>
+    <p class="small muted" style="margin:0">Para un precio de mayoreo de un solo producto (por ejemplo desde 6 piezas), usa “Precio por cantidad” dentro del producto.</p>`;
+}
+function formPromo(x) {
+  const prods = (S.admin?.productos || []).filter((p) => p.activo && !p.es_envase);
+  const elegidos = new Set(x ? x.productos : []);
+  modal(`<h2>${x ? 'Editar promoción' : 'Nueva promoción'}</h2>
+    <label class="field">Nombre<input id="pr-nombre" maxlength="80" value="${esc(x?.nombre || '')}" placeholder="Ej. Cubeta Corona 6 por $120"></label>
+    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
+      <label class="field">Cuántas piezas<input id="pr-cant" type="number" min="2" max="100" step="1" inputmode="numeric" value="${x?.cantidad ?? 6}"></label>
+      <label class="field">Precio de todas<input id="pr-precio" type="number" min="0" step="0.5" inputmode="decimal" value="${x?.precio ?? ''}"></label></div>
+    ${x ? `<label class="row"><input type="checkbox" id="pr-activo" ${x.activo ? 'checked' : ''}> Activa</label>` : ''}
+    <span class="label">Productos que entran (<span id="pr-n">${elegidos.size}</span>)</span>
+    <input id="pr-buscar" class="search" type="text" placeholder="Filtra por nombre…" autocomplete="off" style="padding-left:14px">
+    <div id="pr-lista" class="stack" style="gap:2px;max-height:38vh;overflow:auto">${prods.map((p) => `<label class="row" data-prnom="${esc(norm(p.nombre))}" style="gap:8px;font-weight:600;padding:4px 0"><input type="checkbox" data-prp="${p.id}" ${elegidos.has(p.id) ? 'checked' : ''}> ${esc(p.nombre)} <span class="small muted">${mxn(p.precio)}</span></label>`).join('')}</div>
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="pr-ok" style="flex-grow:1">Guardar</button></div>`);
+  $('#pr-buscar').oninput = () => { const q = norm($('#pr-buscar').value); document.querySelectorAll('[data-prnom]').forEach((r) => (r.style.display = !q || r.dataset.prnom.includes(q) ? '' : 'none')); };
+  $('#pr-lista').onchange = () => { $('#pr-n').textContent = document.querySelectorAll('[data-prp]:checked').length; };
+  $('#pr-ok').onclick = async () => {
+    const lista = [...document.querySelectorAll('[data-prp]:checked')].map((i) => i.dataset.prp);
+    try {
+      await api('pos_admin_promo', { p_token: S.sesion.token, p_id: x?.id || null, p_nombre: $('#pr-nombre').value, p_cantidad: Number($('#pr-cant').value),
+        p_precio: Number($('#pr-precio').value), p_activo: x ? $('#pr-activo').checked : true, p_productos: lista });
+      cerrarModal(); toast('Promoción guardada'); PR.data = null; render();
+    } catch (e) { showErr(e); }
+  };
+}
+
+// ---------- Clientes con crédito (fiado) ----------
+const CL = { data: null };
+async function cargarClientes() {
+  try { CL.data = await api('pos_clientes', { p_token: S.sesion.token }); } catch (e) { showErr(e); }
+  if (S.vista === 'admin' && S.adminTab === 'clientes') render();
+}
+function vistaClientes() {
+  if (!CL.data) { setTimeout(cargarClientes, 0); return '<div class="empty">Cargando…</div>'; }
+  const debe = CL.data.reduce((a, c) => a + Math.max(0, Number(c.saldo)), 0);
+  return `<div class="row between"><h2 style="font-size:20px">Clientes con crédito</h2><button class="btn primary" data-act="cliente-nuevo">Agregar cliente</button></div>
+    <div class="card pad" style="display:flex;flex-direction:column;gap:2px;max-width:280px"><span class="label">Te deben en total</span><b class="num" style="font-size:28px;color:${debe > 0 ? 'var(--red)' : 'var(--ink)'}">${mxn(debe)}</b></div>
+    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col">Cliente</th><th scope="col" class="r">Debe</th><th scope="col" class="r">Límite</th><th scope="col"><br></th></tr></thead><tbody>
+    ${CL.data.map((c) => `<tr style="${c.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:600">${esc(c.nombre)}${c.telefono ? `<br><span class="small muted">${esc(c.telefono)}</span>` : ''}</th>
+      <td class="r" style="${Number(c.saldo) > 0 ? 'color:var(--red);font-weight:800' : ''}">${mxn(c.saldo)}</td><td class="r">${mxn(c.limite)}</td>
+      <td class="r"><div class="row" style="gap:6px;justify-content:flex-end"><button class="btn" data-clmovs="${c.id}">Movimientos</button><button class="btn" data-cledit="${c.id}">Editar</button></div></td></tr>`).join('') || '<tr><td colspan="4"><div class="empty">Sin clientes. Agrega a quien le fías.</div></td></tr>'}
+    </tbody></table></div>
+    <p class="small muted" style="margin:0">En la caja se cobra con “Fiado” y se recibe con “Abono de cliente”. La caja no deja pasar del límite.</p>`;
+}
+function formCliente(c) {
+  modal(`<h2>${c ? 'Editar cliente' : 'Nuevo cliente'}</h2>
+    <label class="field">Nombre<input id="cl-nombre" maxlength="80" value="${esc(c?.nombre || '')}"></label>
+    <label class="field">Teléfono (para mandarle su saldo)<input id="cl-tel" type="tel" maxlength="20" value="${esc(c?.telefono || '')}"></label>
+    <label class="field">Límite de crédito<input id="cl-limite" type="number" min="0" step="10" inputmode="decimal" value="${c ? Number(c.limite) : 300}"></label>
+    ${c ? `<label class="row"><input type="checkbox" id="cl-activo" ${c.activo ? 'checked' : ''}> Activo (se le puede fiar)</label>` : ''}
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="cl-ok" style="flex-grow:1">Guardar</button></div>`);
+  $('#cl-ok').onclick = async () => {
+    try {
+      await api('pos_admin_cliente', { p_token: S.sesion.token, p_id: c?.id || null, p_nombre: $('#cl-nombre').value, p_telefono: $('#cl-tel').value.trim() || null,
+        p_limite: Number($('#cl-limite').value), p_activo: c ? $('#cl-activo').checked : true });
+      cerrarModal(); toast('Cliente guardado'); CL.data = null; render();
+    } catch (e) { showErr(e); }
+  };
+}
+async function verMovsCliente(c) {
+  let m; try { m = await api('pos_cliente_movs', { p_token: S.sesion.token, p_cliente: c.id }); } catch (e) { return showErr(e); }
+  const neg = (S.sesion.negocio && S.sesion.negocio.nombre) || 'Lumeza';
+  const msg = `Hola ${c.nombre}, tu saldo en ${neg} es de ${mxn(c.saldo)}. ¡Gracias!`;
+  const tel = (c.telefono || '').replace(/\D/g, '');
+  const nombreMov = { cargo: 'Compra fiada', abono: 'Abono', ajuste: 'Ajuste' };
+  modal(`<h2>${esc(c.nombre)}</h2><div class="row between"><span class="muted">Debe</span><b class="disp" style="font-size:26px">${mxn(c.saldo)}</b></div>
+    <div style="max-height:45vh;overflow:auto"><table class="t"><tbody>${m.map((x) => `<tr><td class="small">${fechaHora(x.creado_en)}</td><td>${nombreMov[x.tipo] || x.tipo}${x.venta_id ? ` · ticket #${x.venta_id}` : ''}${x.nota ? `<br><span class="small muted">${esc(x.nota)}</span>` : ''}</td><td class="r" style="font-weight:700">${x.tipo === 'cargo' ? '+' : '−'}${mxn(Math.abs(Number(x.monto)))}</td></tr>`).join('') || '<tr><td><div class="empty">Sin movimientos.</div></td></tr>'}</tbody></table></div>
+    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"><a class="btn" href="https://wa.me/${tel.length >= 10 ? (tel.length === 10 ? '52' + tel : tel) : ''}?text=${encodeURIComponent(msg)}" target="_blank" rel="noopener">Mandar saldo por WhatsApp</a><button class="btn" data-act="cerrar">Cerrar</button></div>`);
+}
+async function abonoCliente() {
+  const c = await elegirCliente(0, { abono: true }); if (!c) return;
+  const r = await new Promise((resolve) => {
+    modal(`<h2>Abono de ${esc(c.nombre)}</h2><div class="row between"><span class="muted">Debe</span><b class="disp" style="font-size:26px">${mxn(c.saldo)}</b></div>
+      <label class="field">Cuánto abona<input id="ab-monto" type="number" min="0" step="0.5" inputmode="decimal" value="${Number(c.saldo)}"></label>
+      <div class="chips">${['efectivo', 'tarjeta', 'transferencia'].map((m, i) => `<button class="chip ${i ? '' : 'on'}" data-abm="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`).join('')}</div>
+      <div class="row"><button class="btn" id="ab-no">Cancelar</button><button class="btn primary big" id="ab-si" style="flex-grow:1">Recibir abono</button></div>`);
+    let met = 'efectivo';
+    $('#modal').querySelectorAll('[data-abm]').forEach((b) => (b.onclick = () => { met = b.dataset.abm; $('#modal').querySelectorAll('[data-abm]').forEach((x) => x.classList.toggle('on', x === b)); }));
+    $('#ab-no').onclick = () => { cerrarModal(); resolve(null); };
+    $('#ab-si').onclick = () => { const v = Number($('#ab-monto').value); if (!(v > 0)) return toast('Escribe el monto.', true); cerrarModal(); resolve({ monto: v, metodo: met }); };
+  });
+  if (!r) return;
+  try {
+    const x = await api('pos_abono_cliente', { p_token: S.sesion.token, p_cliente: c.id, p_monto: r.monto, p_metodo: r.metodo });
+    toast(`Abono recibido. ${c.nombre} debe ahora ${mxn(x.saldo)}`); refrescar();
+  } catch (e) { showErr(e); }
 }
 
 // Importar Excel/CSV con SheetJS (se carga solo cuando se usa)
@@ -1568,6 +1958,20 @@ document.addEventListener('click', async (ev) => {
     return solicitar('cancelacion', { venta_id: Number(d.cancelar) }, r.texto);
   }
   if (d.tipoCierre) { CAMBIO = { paso: 1, tipo: d.tipoCierre }; return render(); }
+  if (d.ticket) {
+    try { const v = await api('pos_venta_detalle', { p_token: S.sesion.token, p_folio: Number(d.ticket) }); verTicket({ ...v, cliente: v.cliente, lineas: v.lineas.map((l) => ({ ...l, importe: l.importe })) }); } catch (e) { showErr(e); }
+    return;
+  }
+  if (d.devolver) return elegirDevolucion(Number(d.devolver));
+  if (d.rprango) { [RP.desde, RP.hasta] = rangoRapido(d.rprango); RP.data = null; return render(); }
+  if (d.psdias) { PS.dias = Number(d.psdias); PS.data = null; return render(); }
+  if (d.pscopiar !== undefined) {
+    const [prov, l] = [...pedidoPorProveedor().entries()][Number(d.pscopiar)];
+    try { await navigator.clipboard.writeText(textoPedido(prov, l)); toast('Pedido copiado'); } catch { toast('No se pudo copiar.', true); } return;
+  }
+  if (d.promo) return formPromo(PR.data.find((x) => x.id === d.promo));
+  if (d.cledit) return formCliente(CL.data.find((x) => x.id === d.cledit));
+  if (d.clmovs) return verMovsCliente(CL.data.find((x) => x.id === d.clmovs));
   if (d.admintab) { S.adminTab = d.admintab; if (d.admintab === 'faltantes') { S.falt = null; S.faltMes = null; } return render(); }
   if (d.exfiltro) { S.ex.filtro = d.exfiltro; return render(); }
   if (d.excat !== undefined) { S.ex.cat = d.excat; return render(); }
@@ -1632,6 +2036,26 @@ document.addEventListener('click', async (ev) => {
       try { await api('pos_abrir_cajon', { p_token: S.sesion.token, p_motivo: r.texto }); toast('Registrado'); } catch (e) { showErr(e); } return;
     }
     case 'mis-ventas': return verVentasTurno(false);
+    case 'abono-cliente': return abonoCliente();
+    case 'ticket-ultima': return S.ultimaVenta && verTicket(S.ultimaVenta);
+    case 'caja-camara': {
+      const c = await escanear('Escanea el producto'); if (!c) return;
+      const limpio = (x) => String(x || '').replace(/^0+/, '');
+      const p = S.productos.find((x) => x.activo !== false && x.codigo_barras && (x.codigo_barras === c || limpio(x.codigo_barras) === limpio(c)));
+      if (!p) return toast(`No encontré el código ${c}.`, true);
+      return agregar(p.id);
+    }
+    case 'reporte-ver': RP.desde = $('#rp-desde').value; RP.hasta = $('#rp-hasta').value; RP.data = null; return render();
+    case 'reporte-excel': return reporteExcel();
+    case 'pedido-actualizar': PS.data = null; return render();
+    case 'promo-nueva': return formPromo(null);
+    case 'cliente-nuevo': return formCliente(null);
+    case 'guardar-alcohol':
+      try {
+        const cats = [...document.querySelectorAll('[data-alccat]:checked')].map((i) => i.dataset.alccat);
+        await api('pos_admin_config', { p_token: S.sesion.token, p_config: { alcohol: { activo: $('#alc-on').checked, desde: $('#alc-desde').value, hasta: $('#alc-hasta').value, categorias: cats } } });
+        toast('Horario guardado'); cargarAdmin(); refrescar();
+      } catch (e) { showErr(e); } return;
     case 'pedir-cancelacion': return verVentasTurno(true);
     case 'devolver-producto': return devolverProducto();
     case 'faltantes-mes': S.falt = null; S.faltMes = d.mes || null; return render();
