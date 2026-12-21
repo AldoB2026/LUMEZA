@@ -600,6 +600,7 @@ function vistaCambio() {
       <span class="muted">− Retiros y gastos</span><span class="r">${mxn(r.retiros_gastos)}</span>
       <b>Debería haber</b><b class="r">${mxn(r.esperado)}</b><b>Se contó</b><b class="r">${mxn(r.contado)}</b></div>
     ${caja}
+    ${r.pedidos_vimo && Number(r.pedidos_vimo.pedidos) > 0 ? `<p class="small muted" style="margin:0;font-weight:600">Pedidos de Vimo en este turno: ${r.pedidos_vimo.pedidos} por ${mxn(r.pedidos_vimo.total)}. Salieron del inventario, pero su dinero no entra a esta caja.</p>` : ''}
     ${p.tipo === 'cierre_dia'
       ? `<p class="muted" style="margin:0">El día quedó cerrado. Deja en la caja los ${mxn(r.contado)} contados: el siguiente turno los contará al abrir.</p><button class="btn dark big" data-act="cambio-fin">Terminar</button>`
       : `<p class="muted" style="margin:0">Ahora quien entra cuenta junto contigo y confirma con su PIN que recibe <b>${mxn(r.contado)}</b>.</p><button class="btn dark big" data-act="recibir">Recibe: PIN de quien entra</button>`}
@@ -660,6 +661,7 @@ function vistaTablero() {
         <div class="tile"><span class="small muted">Ventas de hoy</span><span class="v">${mxn(T.hoy.total)}</span><span class="small muted">${T.hoy.tickets} tickets</span></div>
         <div class="tile"><span class="small muted">En efectivo</span><span class="v">${mxn(T.hoy.efectivo)}</span></div>
         <div class="tile"><span class="small muted">Tarjeta y transferencia</span><span class="v">${mxn(Number(T.hoy.tarjeta) + Number(T.hoy.transferencia))}</span></div>
+        ${T.vimo_hoy ? `<div class="tile"><span class="small muted">Pedidos de Vimo</span><span class="v">${mxn(T.vimo_hoy.total)}</span><span class="small muted">${T.vimo_hoy.pedidos} ${Number(T.vimo_hoy.pedidos) === 1 ? 'pedido' : 'pedidos'} · no entran a la caja</span></div>` : ''}
         <div class="tile" style="background:var(--rosa)"><span class="small">Faltante del mes</span><span class="v">${faltMes ? '−' + mxn(faltMes) : mxn(0)}</span><span class="small">${T.hoy.canceladas} ${Number(T.hoy.canceladas) === 1 ? 'cancelación' : 'cancelaciones'} hoy</span></div>
       </div>
       <div class="stack" style="gap:8px"><span class="label">Diferencias de caja del mes</span>
@@ -1185,7 +1187,7 @@ function vistaAdmin() {
   } else if (S.adminTab === 'productos') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Productos (${A.productos.length})</h2><div class="row"><button class="btn" data-act="importar">Importar de Excel</button><button class="btn primary" data-act="producto-nuevo">Agregar producto</button></div></div>
       <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:30%">Producto</th><th scope="col" style="width:16%">Categoría</th><th scope="col" style="width:16%">Código</th><th scope="col" class="r" style="width:12%">Precio</th><th scope="col" class="r" style="width:12%">Existencia</th><th scope="col" style="width:14%"><br></th></tr></thead><tbody>
-      ${A.productos.map((p) => `<tr style="${p.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:500">${esc(p.nombre)}${p.es_envase ? ' <span class="small muted">(envase)</span>' : ''}${p.rapido ? ' <span class="small" style="color:var(--blue)">★</span>' : ''}</th><td>${esc(p.categoria)}</td><td class="small">${esc(p.codigo_barras || '')}</td><td class="r">${mxn(p.precio)}</td><td class="r">${Number(p.existencia)}</td><td class="r"><button class="btn" data-editar-producto="${p.id}">Editar</button></td></tr>`).join('') || '<tr><td colspan="6"><div class="empty">Sin productos. Usa “Importar de Excel”.</div></td></tr>'}
+      ${A.productos.map((p) => `<tr style="${p.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:500">${esc(p.nombre)}${p.es_envase ? ' <span class="small muted">(envase)</span>' : ''}${p.rapido ? ' <span class="small" style="color:var(--blue)">★</span>' : ''}${p.pieza_id ? ` <span class="small muted">(paquete de ${Number(p.piezas_por_paquete)})</span>` : ''}</th><td>${esc(p.categoria)}</td><td class="small">${esc(p.codigo_barras || '')}</td><td class="r">${mxn(p.precio)}</td><td class="r">${Number(p.existencia)}</td><td class="r"><button class="btn" data-editar-producto="${p.id}">Editar</button></td></tr>`).join('') || '<tr><td colspan="6"><div class="empty">Sin productos. Usa “Importar de Excel”.</div></td></tr>'}
       </tbody></table></div>`;
   } else if (S.adminTab === 'dispositivos') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Dispositivos autorizados</h2><button class="btn primary" data-act="dispositivo-nuevo">Autorizar uno nuevo</button></div>
@@ -1231,6 +1233,10 @@ function resumenEvento(e) {
   if (e.tipo === 'venta') return `Ticket #${e.ref} · ${mxn(d.total)} · ${d.metodo}`;
   if (e.tipo === 'turno_entregado') return `Esperado ${mxn(d.esperado)} · contado ${mxn(d.contado)} · dif. ${mxnSigno(d.diferencia)}`;
   if (e.tipo === 'turno_abierto' || e.tipo === 'turno_recibido') return `Fondo ${mxn(d.fondo)}`;
+  if (e.tipo === 'pedido_vimo') return `Pedido ${d.folio || ''} salió · ${Number(d.piezas)} piezas · ${mxn(d.total)}`;
+  if (e.tipo === 'pedido_vimo_regreso') return `Pedido ${d.folio || ''} cancelado: regresó al inventario`;
+  if (e.tipo === 'paquete_abierto') return `${d.cantidad} × ${d.paquete} → ${d.piezas} ${d.pieza}`;
+  if (e.tipo === 'paquete_definido') return `${d.paquete} trae ${d.piezas} ${d.pieza}`;
   if (d.motivo) return d.motivo;
   if (d.monto) return mxn(d.monto);
   return '';
@@ -1268,6 +1274,7 @@ function formProducto(p) {
     <label class="row"><input type="checkbox" id="p-rapido" ${p?.rapido ? 'checked' : ''}> Botón de acceso rápido en la caja</label>
     <label class="row"><input type="checkbox" id="p-envase" ${p?.es_envase ? 'checked' : ''}> Es envase retornable (su precio es el depósito)</label>
     ${p ? `<label class="row"><input type="checkbox" id="p-activo" ${p.activo ? 'checked' : ''}> Activo (se vende)</label>` : ''}
+    ${p ? bloquePaquete(p) : ''}
     <p class="small muted" style="margin:0">Cambiar la existencia a mano queda registrado como ajuste en la bitácora.</p>
     <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="p-ok" style="flex-grow:1">Guardar</button></div>`);
   $('#p-ok').onclick = async () => {
@@ -1275,9 +1282,45 @@ function formProducto(p) {
       codigo_barras: $('#p-cod').value, existencia: $('#p-ex').value, riesgo: Number($('#p-riesgo').value),
       rapido: $('#p-rapido').checked, es_envase: $('#p-envase').checked, activo: p ? $('#p-activo').checked : true };
     if (!x.nombre.trim() || x.precio === '') return toast('Escribe nombre y precio.', true);
-    try { await api('pos_admin_guardar_productos', { p_token: S.sesion.token, p_lista: [x] }); cerrarModal(); toast('Producto guardado'); cargarAdmin(); S.productos = []; }
-    catch (e) { showErr(e); }
+    const pzSel = $('#p-pieza'); const pzNum = $('#p-piezas');
+    const pieza = pzSel ? pzSel.value || null : undefined; const piezas = pzNum ? Number(pzNum.value) || null : null;
+    if (pieza && !(piezas > 1)) return toast('Escribe cuántas piezas trae el paquete.', true);
+    try {
+      await api('pos_admin_guardar_productos', { p_token: S.sesion.token, p_lista: [x] });
+      if (p && pieza !== undefined && (pieza !== (p.pieza_id || null) || (pieza && piezas !== Number(p.piezas_por_paquete)))) {
+        await api('pos_admin_paquete', { p_token: S.sesion.token, p_paquete: p.id, p_pieza: pieza, p_piezas: pieza ? piezas : null });
+      }
+      cerrarModal(); toast('Producto guardado'); cargarAdmin(); S.productos = [];
+    } catch (e) { showErr(e); }
   };
+  const ab = $('#p-abrir');
+  if (ab) ab.onclick = async () => {
+    if (!confirmarSimple(`¿Abrir 1 ${p.nombre}? Pasan ${Number(p.piezas_por_paquete)} piezas sueltas al inventario.`)) return;
+    try {
+      const r = await api('pos_abrir_paquete', { p_token: S.sesion.token, p_paquete: p.id, p_cantidad: 1 });
+      cerrarModal(); toast(`Listo: quedan ${Number(r.quedan_paquetes)} paquetes y ${Number(r.piezas)} ${r.pieza}`); cargarAdmin(); S.productos = [];
+    } catch (e) { showErr(e); }
+  };
+}
+
+// Paquete y pieza: un 12 pack o six que trae piezas sueltas de otro producto.
+// Al vender piezas que no alcanzan, la base abre sola los paquetes que hagan falta.
+function bloquePaquete(p) {
+  const todos = S.admin?.productos || [];
+  const surte = todos.filter((x) => x.pieza_id === p.id);
+  if (surte.length) {
+    return `<div class="card pad stack" style="gap:4px;background:var(--soft);box-shadow:none"><b>Pieza suelta</b>
+      <span class="small muted" style="font-weight:600">Viene dentro de: ${surte.map((x) => `${esc(x.nombre)} (${Number(x.piezas_por_paquete)})`).join(', ')}. Si no alcanzan las sueltas al vender, se abre un paquete solo.</span></div>`;
+  }
+  const opciones = todos.filter((x) => x.id !== p.id && !x.pieza_id && x.activo)
+    .sort((a, b) => (a.categoria === p.categoria ? 0 : 1) - (b.categoria === p.categoria ? 0 : 1) || a.nombre.localeCompare(b.nombre, 'es'));
+  return `<div class="card pad stack" style="gap:8px;background:var(--soft);box-shadow:none"><b>Paquete</b>
+    <span class="small muted" style="font-weight:600">Si es un 12 pack, six o caja, elige la pieza suelta que trae. Al vender piezas que no alcanzan, se abre un paquete solo.</span>
+    <div class="row" style="display:grid;grid-template-columns:minmax(0,1fr) 110px">
+      <label class="field">Trae piezas de<select id="p-pieza"><option value="">No es paquete</option>${opciones.map((x) => `<option value="${x.id}" ${x.id === p.pieza_id ? 'selected' : ''}>${esc(x.nombre)}</option>`).join('')}</select></label>
+      <label class="field">Cuántas<input id="p-piezas" type="number" min="2" max="1000" step="1" inputmode="numeric" value="${p.piezas_por_paquete ? Number(p.piezas_por_paquete) : ''}"></label>
+    </div>
+    ${p.pieza_id && Number(p.existencia) >= 1 ? `<button class="btn" id="p-abrir" type="button">Abrir 1 paquete ahora</button>` : ''}</div>`;
 }
 
 // Importar Excel/CSV con SheetJS (se carga solo cuando se usa)
