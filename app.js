@@ -497,7 +497,7 @@ function panelTicket() {
     ${hay ? `<div class="lineas">${lineas}</div>` : `<div class="ticket-vacio"><div class="marco">${ico('scan')}</div><b style="color:var(--ink);font-size:16px">Listo para vender</b><span class="small">Escanea un código o toca un producto.</span></div>`}
     <div class="ticket-f">
       <div class="pagos"><button data-pagar="tarjeta" ${hay && tot > 0 ? '' : 'disabled'}>Tarjeta</button><button data-pagar="transferencia" ${hay && tot > 0 ? '' : 'disabled'}>Transferencia</button></div>
-      <div class="extras"><button data-act="pedir-cancelacion">Cancelar un ticket</button><button data-act="pedir-descuento">Pedir descuento</button></div>
+      <div class="extras"><button data-act="pedir-cancelacion">Cancelar ticket</button><button data-act="devolver-producto">Devolver producto</button><button data-act="pedir-descuento">Pedir descuento</button></div>
     </div>`;
 }
 
@@ -555,16 +555,59 @@ async function verVentasTurno(paraCancelar = false) {
       <td class="r">${x.estado === 'cancelada' ? `<s>${mxn(x.total)}</s>` : mxn(x.total)}</td>
       <td class="r">${paraCancelar && x.estado === 'pagada' ? `<button class="btn danger" style="min-height:36px;padding:6px 10px" data-cancelar="${x.folio}">Cancelar</button>` : (x.estado === 'cancelada' ? '<span class="small muted">Cancelada</span>' : '')}</td></tr>
       <tr><td colspan="5" class="small muted" style="padding-top:0">${x.lineas.map((l) => `${l.cantidad} × ${esc(l.descripcion)}`).join(' · ')}</td></tr>`).join('');
-    modal(`<h2>${paraCancelar ? '¿Qué ticket quieres cancelar?' : 'Ventas de tu turno'}</h2>
+    modal(`<h2>${paraCancelar ? '¿Qué ticket quieres cancelar?' : 'Ventas de tu turno'}</h2>${paraCancelar ? '<p class="muted" style="margin:0">Solo tickets de tu turno. Para una venta anterior usa Devolver producto.</p>' : ''}
       ${v.length ? `<table class="t"><thead><tr><th scope="col">Ticket</th><th scope="col">Hora</th><th scope="col">Pago</th><th scope="col" class="r">Total</th><th scope="col"><br></th></tr></thead><tbody>${filas}</tbody></table>` : '<div class="empty">Aún no hay ventas en este turno.</div>'}
       <button class="btn" data-act="cerrar">Cerrar</button>`);
   } catch (e) { showErr(e); }
 }
 
+// ---------- Devolver un producto de un ticket (sin esperar al dueño; queda registrado y se avisa) ----------
+async function devolverProducto() {
+  let v = [];
+  try { v = await api('pos_ventas_turno', { p_token: S.sesion.token }); } catch (e) { return showErr(e); }
+  const pagadas = v.filter((x) => x.estado === 'pagada').slice(0, 8);
+  modal(`<h2>Devolver producto</h2><p class="muted" style="margin:0">Elige el ticket de la compra. Queda registrado con tu nombre y los dueños reciben un aviso.</p>
+    ${pagadas.length ? `<div class="stack" style="gap:6px">${pagadas.map((x) => `<button class="btn" style="justify-content:space-between" data-devticket="${x.folio}"><span>#${x.folio} · ${hora(x.creado_en)}</span><span>${mxn(x.total)}</span></button>`).join('')}</div>` : ''}
+    <label class="field">¿Es de otro turno? Número de ticket<input id="dv-folio" type="number" min="1" inputmode="numeric"></label>
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="dv-buscar" style="flex-grow:1">Buscar ticket</button></div>`);
+  $('#dv-buscar').onclick = () => { const n = Number($('#dv-folio').value); if (!(n > 0)) return toast('Escribe el número de ticket.', true); elegirDevolucion(n); };
+  $('#modal').querySelectorAll('[data-devticket]').forEach((b) => (b.onclick = () => elegirDevolucion(Number(b.dataset.devticket))));
+}
+async function elegirDevolucion(folio) {
+  let t;
+  try { t = await api('pos_ticket', { p_token: S.sesion.token, p_folio: folio }); } catch (e) { return showErr(e); }
+  const lineas = t.lineas.filter((l) => Number(l.quedan) > 0);
+  if (!lineas.length) return toast(`Del ticket #${folio} ya no queda nada por devolver.`, true);
+  modal(`<h2>Ticket #${t.folio}</h2><p class="muted" style="margin:0">${fechaHora(t.creado_en)} · pagado con ${esc(t.metodo)}. ¿Qué regresa el cliente?</p>
+    <table class="t"><thead><tr><th scope="col">Producto</th><th scope="col" class="r">Precio</th><th scope="col" class="r">Devuelve</th></tr></thead><tbody>
+    ${lineas.map((l, i) => `<tr><th scope="row" style="font-weight:600">${esc(l.nombre)}<div class="small muted">Compró ${Number(l.vendidas)}${Number(l.devueltas) ? `, ya devolvió ${Number(l.devueltas)}` : ''}</div></th><td class="r">${mxn(l.precio)}</td>
+      <td class="r"><input class="n" type="number" min="0" max="${Number(l.quedan)}" step="1" value="0" data-dvi="${i}" aria-label="Piezas que devuelve de ${esc(l.nombre)}" style="width:72px"></td></tr>`).join('')}
+    </tbody></table>
+    <label class="field">Motivo de la devolución<input id="dv-motivo" type="text" maxlength="200"></label>
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="dv-ok" style="flex-grow:1">Registrar devolución</button></div>`);
+  $('#dv-ok').onclick = async () => {
+    const motivo = $('#dv-motivo').value.trim();
+    const elegidas = [...$('#modal').querySelectorAll('[data-dvi]')].map((i) => ({ l: lineas[+i.dataset.dvi], n: Number(i.value) })).filter((x) => x.n > 0);
+    if (!elegidas.length) return toast('Pon cuántas piezas regresa el cliente.', true);
+    if (elegidas.some((x) => x.n > Number(x.l.quedan) || !Number.isInteger(x.n))) return toast('Revisa las cantidades.', true);
+    if (!motivo) return toast('Escribe el motivo.', true);
+    cerrarModal();
+    let total = 0;
+    for (const x of elegidas) {
+      try { const r = await api('pos_devolver_producto', { p_token: S.sesion.token, p_venta: t.folio, p_producto: x.l.producto_id, p_cantidad: x.n, p_motivo: motivo }); total += Number(r.importe); }
+      catch (e) { showErr(e); break; }
+    }
+    if (total > 0) toast(t.metodo === 'efectivo' ? `Devolución registrada. Regresa ${mxn(total)} al cliente.` : `Devolución registrada por ${mxn(total)}. Regrésalo por ${t.metodo}.`);
+    refrescar();
+  };
+}
+
 async function solicitar(tipo, datos, motivo) {
   try {
-    await api('pos_solicitar', { p_token: S.sesion.token, p_tipo: tipo, p_datos: datos, p_motivo: motivo });
-    toast('Solicitud enviada a los dueños'); await refrescar();
+    const r = await api('pos_solicitar', { p_token: S.sesion.token, p_tipo: tipo, p_datos: datos, p_motivo: motivo });
+    if (r && r.cancelada) toast(r.metodo === 'efectivo' ? `Ticket cancelado. Regresa ${mxn(r.total)} al cliente.` : 'Ticket cancelado. Los dueños reciben un aviso.');
+    else toast('Solicitud enviada a los dueños');
+    await refrescar();
   } catch (e) { showErr(e); }
 }
 
@@ -603,6 +646,7 @@ function vistaCambio() {
     <div class="kv"><span class="muted">Fondo inicial</span><span class="r">${mxn(r.fondo_inicial)}</span>
       <span class="muted">+ Ventas en efectivo</span><span class="r">${mxn(r.ventas_efectivo)}</span>
       <span class="muted">− Retiros y gastos</span><span class="r">${mxn(r.retiros_gastos)}</span>
+      ${Number(r.devoluciones) ? `<span class="muted">− Devoluciones en efectivo</span><span class="r">${mxn(r.devoluciones)}</span>` : ''}
       <b>Debería haber</b><b class="r">${mxn(r.esperado)}</b><b>Se contó</b><b class="r">${mxn(r.contado)}</b></div>
     ${caja}
     ${r.pedidos_vimo && Number(r.pedidos_vimo.pedidos) > 0 ? `<p class="small muted" style="margin:0;font-weight:600">Pedidos de Vimo en este turno: ${r.pedidos_vimo.pedidos} por ${mxn(r.pedidos_vimo.total)}. Salieron del inventario, pero su dinero no entra a esta caja.</p>` : ''}
@@ -658,7 +702,7 @@ function vistaTablero() {
         ${t ? `<span class="label" style="color:var(--ink)">Efectivo esperado en caja</span>
           <div class="big">${mxn(t.efectivo_esperado)}</div>
           <span style="font-weight:700">${esc(t.cajero)} · desde ${hora(t.abierto_en)}${t.estado === 'entregando' ? ' · entregando turno' : ''}</span>
-          <div class="mini"><div>Fondo<b>${mxn(t.fondo_inicial)}</b></div><div>Efectivo<b>+${mxn(t.ventas_efectivo)}</b></div><div>Retiros<b>−${mxn(t.retiros_gastos)}</b></div></div>`
+          <div class="mini"><div>Fondo<b>${mxn(t.fondo_inicial)}</b></div><div>Efectivo<b>+${mxn(t.ventas_efectivo)}</b></div><div>Retiros y devol.<b>−${mxn(Number(t.retiros_gastos) + Number(t.devoluciones || 0))}</b></div></div>`
         : `<span class="label" style="color:var(--ink)">Caja</span><div class="big" style="font-size:38px">Cerrada</div><span style="font-weight:700">El siguiente turno contará el fondo al abrir.</span>`}
       </div>
       ${pend ? `<div class="stack" style="gap:10px">${pend}</div>` : ''}
@@ -722,9 +766,9 @@ function pintarTarea() {
   }
   const p = t.producto;
   const escanear = p.tiene_codigo && G.codigo === null;
-  el.innerHTML = `<div class="tfs ${t.reconteo ? 'rec' : ''}" role="dialog" aria-modal="true" aria-label="Conteo de inventario"><div class="tfs-in">
-    <div class="tfs-saludo">${t.reconteo ? 'Cuéntalo otra vez, con calma' : `${saludo()}, ${nom}`}</div>
-    <div class="tfs-lbl">${t.reconteo ? 'Revisa bien todo el anaquel, el refri y la bodega' : escanear ? 'Busca y escanea' : 'Necesitas contar'}</div>
+  el.innerHTML = `<div class="tfs" role="dialog" aria-modal="true" aria-label="Conteo de inventario"><div class="tfs-in">
+    <div class="tfs-saludo">${t.reconteo ? 'Segundo conteo' : `${saludo()}, ${nom}`}</div>
+    <div class="tfs-lbl">${t.reconteo ? 'Siempre se cuenta dos veces. Vuelve a contar anaquel, refri y bodega' : escanear ? 'Busca y escanea' : 'Necesitas contar'}</div>
     <div class="tfs-prod">${esc(p.nombre)}</div>
     <p class="tfs-sub">${esc(p.categoria)}${G.faltan ? ` · te faltan ${G.faltan} ${G.faltan === 1 ? 'producto' : 'productos'} hoy` : ''}</p>
     ${escanear ? `
@@ -1182,13 +1226,15 @@ async function cargarAdmin() {
 function vistaAdmin() {
   const A = S.admin;
   if (!A) { cargarAdmin(); return barraSuperior() + `<div class="empty">Cargando…</div>`; }
-  const tabs = [['usuarios', 'Usuarios'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
+  const tabs = [['usuarios', 'Usuarios'], ['faltantes', 'Faltantes'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
   let cuerpo = '';
   if (S.adminTab === 'usuarios') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Usuarios</h2><button class="btn primary" data-act="usuario-nuevo">Agregar usuario</button></div>
       <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:40%">Nombre</th><th scope="col" style="width:30%">Rol</th><th scope="col" style="width:15%">Estado</th><th scope="col" style="width:15%"><br></th></tr></thead><tbody>
       ${A.usuarios.map((u) => `<tr><th scope="row" style="font-weight:500">${esc(u.nombre)}</th><td>${[u.es_dueno && 'Dueño', u.es_cajero && 'Cajero'].filter(Boolean).join(' + ')}</td><td>${u.activo ? 'Activo' : '<span class="muted">Inactivo</span>'}</td><td class="r"><button class="btn" data-editar-usuario="${u.id}">Editar</button></td></tr>`).join('')}
       </tbody></table></div><p class="small muted">Cada persona entra con su propio PIN. El socio que cubre turnos debe tener los roles Dueño + Cajero.</p>`;
+  } else if (S.adminTab === 'faltantes') {
+    cuerpo = vistaFaltantes();
   } else if (S.adminTab === 'existencias') {
     cuerpo = vistaExistencias(A);
   } else if (S.adminTab === 'productos') {
@@ -1224,6 +1270,53 @@ function vistaAdmin() {
   return barraSuperior() + `<main class="wrap"><div class="stack" style="flex:1 1 100%;min-width:0">
     <div class="chips">${tabs.map(([v, l]) => `<button class="chip ${S.adminTab === v ? 'on' : ''}" data-admintab="${v}">${l}</button>`).join('')}</div>
     ${cuerpo}</div></main>`;
+}
+
+// ---------- Faltantes: cuenta por trabajador (solo dueño) ----------
+// Caja: lo que faltó al contar el dinero del turno. Mercancía: lo que faltó en un conteo, a nombre de quien
+// atendió entre ese conteo y el anterior; si atendieron varios, queda "a repartir" para que decida el dueño.
+// 1a y 2a vez del mes: aviso. 3a en adelante: rojo. Lumeza solo lleva la cuenta: no descuenta nada.
+async function cargarFaltantes() {
+  try { S.falt = await api('pos_cuenta_trabajadores', { p_token: S.sesion.token, p_mes: S.faltMes || null }); }
+  catch (e) { S.falt = { error: e.message }; }
+  if (S.vista === 'admin' && S.adminTab === 'faltantes') render();
+}
+function vistaFaltantes() {
+  const F = S.falt;
+  if (!F) { cargarFaltantes(); return '<div class="empty">Cargando…</div>'; }
+  if (F.error) return `<div class="alert urgente"><b>No se pudo cargar</b><span>${esc(F.error)}</span></div>`;
+  const [y, m] = F.mes.split('-').map(Number);
+  const nomMes = new Date(y, m - 1, 1).toLocaleDateString('es-MX', { month: 'long', year: 'numeric' });
+  const otro = (dy) => { const d = new Date(y, m - 1 + dy, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`; };
+  const color = { rojo: 'var(--red)', aviso: 'var(--amber)', ok: 'var(--green)', repartir: 'var(--ink)' };
+  const etiqueta = { rojo: 'En rojo', aviso: 'Aviso', ok: 'Sin faltantes', repartir: 'A repartir' };
+  const personas = F.personas.map((p) => `<div class="card pad" style="gap:2px;display:flex;flex-direction:column;border-left:6px solid ${color[p.nivel]}">
+      <b style="font-size:16px">${esc(p.nombre)}</b>
+      <span class="disp" style="font-size:26px;color:${p.total > 0 ? 'var(--red)' : 'var(--ink)'}">${mxn(p.total)}</span>
+      <span class="small" style="font-weight:700;color:${color[p.nivel]}">${etiqueta[p.nivel]}${p.veces ? ` · ${p.veces} ${p.veces === 1 ? 'vez' : 'veces'} este mes` : ''}</span>
+      <span class="small muted">Caja ${mxn(p.caja)} · Mercancía ${mxn(p.mercancia)}</span></div>`).join('');
+  const filas = F.incidentes.map((i) => {
+    const que = i.tipo === 'caja'
+      ? `Caja: debía haber ${mxn(i.esperado)}, se contó ${mxn(i.contado)}`
+      : `${esc(i.producto)}: el sistema esperaba ${Number(i.esperado)}, se contaron ${Number(i.contado)}. Faltan ${Number(i.faltan)}`;
+    const quien = i.persona ? `${esc(i.persona)}${i.vez ? ` · ${i.vez}ª vez` : ''}` : (i.personas.length ? `A repartir: ${i.personas.map(esc).join(', ')}` : 'A repartir: primer conteo de este producto');
+    return `<tr><td class="small">${fechaHora(i.cuando)}</td><th scope="row" style="font-weight:600">${que}</th><td><span style="font-weight:700;color:${color[i.nivel]}">${quien}</span></td><td class="r" style="font-weight:700">${mxn(i.valor)}</td></tr>`;
+  }).join('');
+  const H = F.hoy; const mov = [
+    ...H.cancelaciones.map((x) => ({ c: x.cuando, t: `Canceló el ticket #${x.ticket} (${mxn(x.total)}, ${esc(x.metodo)})`, q: x.quien, mo: x.motivo })),
+    ...H.devoluciones.map((x) => ({ c: x.cuando, t: `Devolvió ${Number(x.cantidad)} × ${esc(x.producto)} (${mxn(x.importe)}, ticket #${x.ticket})${x.otro_turno ? ' · ticket de otro turno' : ''}`, q: x.quien, mo: x.motivo })),
+    ...H.envases.map((x) => ({ c: x.cuando, t: `Devolución de envase: ${Number(x.cantidad)} × ${esc(x.producto)} (${mxn(x.importe)}, ticket #${x.ticket})`, q: x.quien, mo: '' })),
+    ...H.cajon.map((x) => ({ c: x.cuando, t: 'Abrió el cajón sin venta', q: x.quien, mo: x.motivo })),
+  ].sort((a, b) => new Date(b.c) - new Date(a.c));
+  return `<div class="row between"><h2 style="font-size:20px">Faltantes de ${nomMes}</h2>
+      <div class="row"><button class="btn" data-act="faltantes-mes" data-mes="${otro(-1)}">Mes anterior</button><button class="btn" data-act="faltantes-mes" data-mes="${otro(1)}">Mes siguiente</button></div></div>
+    <p class="small muted" style="margin:0;font-weight:600">La 1ª y 2ª vez del mes salen como aviso; desde la 3ª, en rojo. Lumeza solo lleva la cuenta: no descuenta nada del sueldo.</p>
+    <div class="tiles">${personas || '<div class="empty">No hay cajeros.</div>'}${Number(F.a_repartir) ? `<div class="card pad" style="gap:2px;display:flex;flex-direction:column;border-left:6px solid var(--ink)"><b style="font-size:16px">A repartir</b><span class="disp" style="font-size:26px">${mxn(F.a_repartir)}</span><span class="small muted">Faltantes con varias personas en el turno. Tú decides.</span></div>` : ''}</div>
+    <div class="stack" style="gap:8px"><span class="label">Qué no cuadró</span>
+      <div class="card" style="overflow-x:auto">${filas ? `<table class="t" style="min-width:640px"><thead><tr><th scope="col" style="width:18%">Cuándo</th><th scope="col" style="width:46%">Qué</th><th scope="col" style="width:24%">Quién</th><th scope="col" class="r" style="width:12%">A costo</th></tr></thead><tbody>${filas}</tbody></table>` : '<div class="empty">Todo cuadró este mes.</div>'}</div></div>
+    <div class="stack" style="gap:8px"><span class="label">Cancelaciones y devoluciones de hoy</span>
+      <div class="card" style="overflow-x:auto">${mov.length ? `<table class="t" style="min-width:600px"><thead><tr><th scope="col" style="width:14%">Hora</th><th scope="col" style="width:46%">Qué hizo</th><th scope="col" style="width:16%">Quién</th><th scope="col" style="width:24%">Motivo</th></tr></thead><tbody>
+        ${mov.map((x) => `<tr><td class="small">${hora(x.c)}</td><th scope="row" style="font-weight:600">${x.t}</th><td>${esc(x.q)}</td><td class="small muted">${esc(x.mo)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">Hoy no hubo cancelaciones ni devoluciones.</div>'}</div></div>`;
 }
 
 // ---------- Existencias (solo dueño) ----------
@@ -1471,11 +1564,11 @@ document.addEventListener('click', async (ev) => {
   if (d.quitar) { S.ticket.splice(+d.quitar, 1); return render(); }
   if (d.pagar) return pagar(d.pagar);
   if (d.cancelar) {
-    const r = await pedirTexto(`Cancelar ticket #${d.cancelar}`, 'Motivo de la cancelación'); if (!r) return;
+    const r = await pedirTexto(`Cancelar ticket #${d.cancelar}`, 'Motivo de la cancelación', { detalle: 'Se cancela al momento y los dueños reciben un aviso con tu nombre y el motivo.' }); if (!r) return;
     return solicitar('cancelacion', { venta_id: Number(d.cancelar) }, r.texto);
   }
   if (d.tipoCierre) { CAMBIO = { paso: 1, tipo: d.tipoCierre }; return render(); }
-  if (d.admintab) { S.adminTab = d.admintab; return render(); }
+  if (d.admintab) { S.adminTab = d.admintab; if (d.admintab === 'faltantes') { S.falt = null; S.faltMes = null; } return render(); }
   if (d.exfiltro) { S.ex.filtro = d.exfiltro; return render(); }
   if (d.excat !== undefined) { S.ex.cat = d.excat; return render(); }
   if (d.entrada) return verEntrada(d.entrada);
@@ -1540,6 +1633,8 @@ document.addEventListener('click', async (ev) => {
     }
     case 'mis-ventas': return verVentasTurno(false);
     case 'pedir-cancelacion': return verVentasTurno(true);
+    case 'devolver-producto': return devolverProducto();
+    case 'faltantes-mes': S.falt = null; S.faltMes = d.mes || null; return render();
     case 'pedir-descuento': {
       const r = await pedirTexto('Pedir descuento', 'Motivo', { monto: true }); if (r) solicitar('descuento', { monto: r.monto }, r.texto); return;
     }
