@@ -1013,7 +1013,55 @@ function vistaMetas() {
   }).join('');
   const tabla = `<div class="stack" style="gap:8px"><span class="label">Día por día</span><div class="card" style="overflow-x:auto">${filas ? `<table class="t" style="min-width:520px"><thead><tr><th scope="col">Día</th><th scope="col" class="r">Meta</th><th scope="col" class="r">Cierre</th><th scope="col" class="r">Diferencia</th><th scope="col" class="r">De la meta</th></tr></thead><tbody>${filas}</tbody></table>` : '<div class="empty">Este mes todavía no empieza.</div>'}</div>
     <p class="small muted" style="margin:0;font-weight:600">El cierre de cada día suma lo cobrado en caja y los pedidos de Vimo que salieron, de las 12 am a las 11:59 pm. Las ventas canceladas no cuentan.</p></div>`;
-  return barraSuperior() + `<main class="wrap"><section class="sec stack">${cab}${bloques.join('')}${tabla}</section></main>`;
+  return barraSuperior() + `<main class="wrap"><section class="sec stack">${cab}${bloques.join('')}${graficasMetas(M, hoy)}${tabla}</section></main>`;
+}
+
+// Gráficas del mes: cierre de cada día contra su meta, y lo acumulado contra la meta acumulada.
+const ticksPesos = (max) => { const paso = [500, 1000, 2000, 2500, 5000, 10000, 20000, 25000, 50000, 100000].find((p) => max / p <= 5) || 200000; const t = []; for (let v = 0; v <= max + paso * 0.001; v += paso) t.push(v); if (t[t.length - 1] < max) t.push(t[t.length - 1] + paso); return t; };
+const ejePesos = (v) => (v >= 10000 ? Math.round(v / 1000) + 'k' : v.toLocaleString('es-MX'));
+function graficasMetas(M, hoy) {
+  const W = 680, H = 230, L = 46, R = 58, T = 14, B = 26, pw = W - L - R, ph = H - T - B;
+  const dias = M.dias, nd = dias.length, band = pw / nd, bw = Math.min(18, band * 0.62);
+  const ventas = dias.map((f) => (f <= hoy ? ventaDia(f) : null));
+  const max1 = Math.max(1, ...dias.map((f) => M.metas[f]), ...ventas.map((v) => v || 0));
+  const t1 = ticksPesos(max1), y1max = t1[t1.length - 1], y1 = (v) => T + ph - (v / y1max) * ph;
+  const xc = (i) => L + band * i + band / 2;
+  const grid = (t, y) => t.map((v) => `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end" font-size="11" fill="var(--muted)">${ejePesos(v)}</text>`).join('');
+  const ejeX = dias.map((f, i) => (i === 0 || i === nd - 1 || ((i + 1) % 5 === 0 && nd - 1 - i >= 3) ? `<text x="${xc(i)}" y="${H - 8}" text-anchor="middle" font-size="11" fill="var(--muted)">${Number(f.slice(8))}</text>` : '')).join('');
+  const barra = (x, yTop, yBase, w) => { const r = Math.min(4, (yBase - yTop) / 2, w / 2); return `M${x - w / 2},${yBase}V${yTop + r}Q${x - w / 2},${yTop} ${x - w / 2 + r},${yTop}H${x + w / 2 - r}Q${x + w / 2},${yTop} ${x + w / 2},${yTop + r}V${yBase}Z`; };
+  const barras = dias.map((f, i) => {
+    const v = ventas[i]; const m = M.metas[f];
+    const det = `${fechaDia(f)}: ${f === hoy ? 'va en' : 'cerró en'} ${pesos(v || 0)}, meta ${pesos(m)}${v != null ? `, ${v >= m ? 'arriba ' + pesos(v - m) : 'faltó ' + pesos(m - v)}` : ''}`;
+    const hit = `<rect x="${L + band * i}" y="${T}" width="${band}" height="${ph}" fill="transparent" data-mdet="${esc(f > hoy ? `${fechaDia(f)}: meta ${pesos(m)}` : det)}"><title>${esc(f > hoy ? `${fechaDia(f)}: meta ${pesos(m)}` : det)}</title></rect>`;
+    if (v == null || v <= 0) return hit;
+    const color = f === hoy ? 'var(--line2)' : v >= m ? 'var(--green)' : 'var(--coral)';
+    return `<path d="${barra(xc(i), y1(v), y1(0), bw)}" fill="${color}"/>` + hit;
+  }).join('');
+  let paso = ''; dias.forEach((f, i) => { const x0 = L + band * i, x1 = x0 + band, y = y1(M.metas[f]); paso += (i ? `L${x0},${y}` : `M${x0},${y}`) + `L${x1},${y}`; });
+  const ultMeta = M.metas[dias[nd - 1]];
+  const g1 = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Cierre de cada día contra su meta" style="display:block;font-family:inherit">${grid(t1, y1)}<line x1="${L}" x2="${W - R}" y1="${y1(0)}" y2="${y1(0)}" stroke="var(--line2)" stroke-width="1"/>${barras}<path d="${paso}" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="6 4" pointer-events="none"/><text x="${W - R + 6}" y="${y1(ultMeta) + 4}" font-size="11" font-weight="800" fill="var(--muted)">Meta</text>${ejeX}</svg>`;
+  // Diferencia acumulada contra la meta (solo días ya cerrados)
+  let acV = 0, acM = 0; const dif = [];
+  dias.forEach((f) => { if (f < hoy) { acV += ventaDia(f); acM += M.metas[f]; dif.push(acV - acM); } });
+  const nv = dif.length, ult = nv ? dif[nv - 1] : 0, okAc = ult >= 0;
+  const lo = Math.min(0, ...dif), hi = Math.max(0, ...dif), span = Math.max(500, hi - lo);
+  const paso2 = [100, 200, 250, 500, 1000, 2000, 2500, 5000, 10000, 20000, 50000].find((p) => span / p <= 4) || 100000;
+  const y2lo = Math.floor(lo / paso2) * paso2, y2hi = Math.max(paso2, Math.ceil(hi / paso2) * paso2) ;
+  const t2 = []; for (let v = y2lo; v <= y2hi; v += paso2) t2.push(v);
+  const y2 = (v) => T + ph - ((v - y2lo) / (y2hi - y2lo)) * ph;
+  const xr = (i) => L + band * (i + 1);
+  const signo = (v) => (v > 0 ? '+' : v < 0 ? '−' : '') + ejePesos(Math.abs(Math.round(v)));
+  const grid2 = t2.map((v) => `<line x1="${L}" x2="${W - R}" y1="${y2(v)}" y2="${y2(v)}" stroke="var(--line)" stroke-width="1"/><text x="${L - 6}" y="${y2(v) + 4}" text-anchor="end" font-size="11" fill="var(--muted)">${signo(v)}</text>`).join('');
+  const puntos = dif.map((v, i) => `<rect x="${L + band * i}" y="${T}" width="${band}" height="${ph}" fill="transparent" data-mdet="${esc(`Al cierre del ${fechaCorta(dias[i])}: ${v >= 0 ? 'arriba' : 'abajo'} de la meta por ${pesos(Math.abs(v))}`)}"><title>${esc(`Al cierre del ${fechaCorta(dias[i])}: ${v >= 0 ? 'arriba' : 'abajo'} de la meta por ${pesos(Math.abs(v))}`)}</title></rect>`).join('');
+  const g2 = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Cuánto vamos arriba o abajo de la meta en el mes" style="display:block;font-family:inherit">${grid2}
+    <line x1="${L}" x2="${W - R}" y1="${y2(0)}" y2="${y2(0)}" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="6 4"/><text x="${W - R + 6}" y="${y2(0) + 4}" font-size="11" font-weight="800" fill="var(--muted)">Meta</text>
+    ${nv ? `<path d="M${L},${y2(0)}${dif.map((v, i) => `L${xr(i)},${y2(v)}`).join('')}" fill="none" stroke="var(--ink)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${xr(nv - 1)}" cy="${y2(ult)}" r="4.5" fill="var(--ink)" stroke="#fff" stroke-width="2"/><text x="${xr(nv - 1) + 8}" y="${y2(ult) + (Math.abs(y2(ult) - y2(0)) < 14 ? (ult >= 0 ? -8 : 16) : 4)}" font-size="12" font-weight="800" fill="var(--ink)">${signo(ult)}</text>` : ''}
+    ${puntos}${ejeX}</svg>`;
+  const leyenda = `<div class="row small" style="gap:14px;font-weight:700;color:var(--muted)"><span class="row" style="gap:6px"><i style="width:12px;height:12px;border-radius:3px;background:var(--green)"></i>Llegó a la meta</span><span class="row" style="gap:6px"><i style="width:12px;height:12px;border-radius:3px;background:var(--coral)"></i>No llegó</span><span class="row" style="gap:6px"><i style="width:12px;height:12px;border-radius:3px;background:var(--line2)"></i>Hoy, en curso</span><span class="row" style="gap:6px"><i style="width:16px;border-top:2px dashed var(--muted)"></i>Meta</span></div>`;
+  return `<div class="card pad stack" style="gap:10px"><span class="label">Cierre de cada día contra su meta</span>${leyenda}${g1}
+      <span class="small muted" id="mt-det" style="font-weight:700;min-height:18px">Toca un día para ver su cierre.</span></div>
+    <div class="card pad stack" style="gap:10px"><div class="row between"><span class="label">Arriba o abajo de la meta en el mes</span><span class="small" style="font-weight:800;color:${nv ? (okAc ? 'var(--green)' : 'var(--red)') : 'var(--muted)'}">${nv ? `${okAc ? 'Arriba' : 'Abajo'} ${pesos(Math.abs(ult))} al cierre de ayer` : ''}</span></div>
+      <span class="small muted" style="font-weight:600;margin-top:-4px">Suma lo que cada día quedó arriba o abajo de su meta. Si la línea sube, vamos recuperando.</span>${nv ? g2 : '<div class="empty">Todavía no cierra ningún día de este mes.</div>'}</div>`;
 }
 
 function modalMetas() {
@@ -2347,6 +2395,9 @@ document.addEventListener('click', async (ev) => {
 });
 
 function confirmarSimple(msg) { return window.confirm(msg); }
+
+// Metas: tocar un día de la gráfica muestra su detalle
+document.addEventListener('click', (ev) => { const r = ev.target.closest && ev.target.closest('[data-mdet]'); const out = $('#mt-det'); if (r && out) out.textContent = r.dataset.mdet; });
 
 document.addEventListener('input', (ev) => {
   if (ev.target.dataset && ev.target.dataset.encant !== undefined) { const l = EN.lineas[Number(ev.target.dataset.encant)]; if (l) l.cantidad = Math.max(1, Number(ev.target.value) || 1); return; }
