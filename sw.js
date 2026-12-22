@@ -1,5 +1,5 @@
 // Guarda la app para que abra aunque no haya internet. Los datos siempre van a Supabase.
-const CACHE = 'lumeza-v14';
+const CACHE = 'lumeza-v15';
 const ARCHIVOS = ['./', './index.html', './app.js', './manifest.webmanifest', './logo.png', './simbolo.png', './icono-192.png', './icono-512.png', './escaner.js'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ARCHIVOS))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => { e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== CACHE).map((k) => caches.delete(k))))); self.clients.claim(); });

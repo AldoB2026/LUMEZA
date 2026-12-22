@@ -288,7 +288,7 @@ setInterval(() => {
 // Refresco periódico
 setInterval(() => {
   if (!S.sesion) return;
-  if (S.vista === 'tablero') cargarTablero(); else if (S.vista === 'caja' && !$('#modal').innerHTML) refrescar();
+  if (S.vista === 'tablero') { cargarTablero(); cargarMetas(true); } else if (S.vista === 'metas' && !$('#modal').innerHTML) cargarMetas(true); else if (S.vista === 'caja' && !$('#modal').innerHTML) refrescar();
   else if (S.vista === 'inventario') conteoLigero();
   else if (S.vista === 'tareas' && !$('#modal').innerHTML) cargarTareas();
 }, 10000);
@@ -336,6 +336,7 @@ function render() {
   if (S.ubicBloqueo) return (app.innerHTML = vistaFuera());
   let html;
   if (S.vista === 'tablero') html = vistaTablero();
+  else if (S.vista === 'metas') html = vistaMetas();
   else if (S.vista === 'admin') html = vistaAdmin();
   else if (S.vista === 'cambio') html = vistaCambio();
   else if (S.vista === 'inventario') html = vistaInventario();
@@ -376,7 +377,7 @@ function barraSuperior(extra = '') {
   const tabs = [];
   if (u.es_cajero) tabs.push(['caja', 'Caja']);
   tabs.push(['inventario', 'Inventario'], ['tareas', 'Tareas']);
-  if (u.es_dueno) tabs.push(['tablero', 'Tablero'], ['admin', 'Administración']);
+  if (u.es_dueno) tabs.push(['tablero', 'Tablero'], ['metas', 'Metas'], ['admin', 'Administración']);
   return `<header class="top">
     <div class="brand"><img src="logo.png" alt="Lumeza" height="38"><small class="hide-md">${esc(S.sesion.negocio?.nombre || '')}</small></div>
     <div class="meta">
@@ -853,6 +854,7 @@ function vistaTablero() {
         <div class="tile"><span class="small muted">Tarjeta y transferencia</span><span class="v">${mxn(Number(T.hoy.tarjeta) + Number(T.hoy.transferencia))}</span></div>
         ${Number(T.hoy.fiado) > 0 || Number(T.fiado_saldo) > 0 ? `<div class="tile"><span class="small muted">Fiado</span><span class="v">${mxn(Math.max(0, Number(T.fiado_saldo)))}</span><span class="small muted">te deben · hoy se fió ${mxn(T.hoy.fiado)}</span></div>` : ''}
         ${T.vimo_hoy ? `<div class="tile"><span class="small muted">Pedidos de Vimo</span><span class="v">${mxn(T.vimo_hoy.total)}</span><span class="small muted">${T.vimo_hoy.pedidos} ${Number(T.vimo_hoy.pedidos) === 1 ? 'pedido' : 'pedidos'} · no entran a la caja</span></div>` : ''}
+        ${tileMetaTablero(T)}
         <div class="tile" style="background:var(--rosa)"><span class="small">Faltante del mes</span><span class="v">${faltMes ? '−' + mxn(faltMes) : mxn(0)}</span><span class="small">${T.hoy.canceladas} ${Number(T.hoy.canceladas) === 1 ? 'cancelación' : 'cancelaciones'} hoy</span></div>
       </div>
       <div class="stack" style="gap:8px"><span class="label">Diferencias de caja del mes</span>
@@ -865,6 +867,180 @@ function vistaTablero() {
         <div class="timeline">${alertas || '<div class="empty">Sin alertas.</div>'}</div></div>
       ${T.top_hoy.length ? `<div class="card pad stack" style="gap:4px"><span class="label">Más vendidos hoy</span>${T.top_hoy.map((x, i) => `<div class="row between" style="padding:9px 0;${i ? 'border-top:1px solid var(--line)' : ''}"><span style="font-weight:700">${esc(x.nombre)}</span><span class="muted" style="font-weight:700">${Number(x.cantidad)} · ${mxn(x.importe)}</span></div>`).join('')}</div>` : ''}
     </aside></main>`;
+}
+
+// ---------- Metas de venta (solo dueño) ----------
+// Metas diarias del plan de negocios del Modelorama ("Metas mes a mes", 10 dic 2026). El dueño las cambia en "Ajustar metas".
+const METAS_PLAN = [2500, 2800, 3600, 4000, 4400, 4800, 5100, 5400, 5600, 5800, 6000, 6500];
+const DIAS_SEM = ['Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado', 'Domingo'];
+const MT = { data: null, dias: {}, mes: null, cargando: false, error: null };
+const pesos = (n) => '$' + Math.round(Number(n) || 0).toLocaleString('es-MX');
+const fUTC = (iso) => new Date(iso + 'T00:00:00Z');
+const isoUTC = (d) => d.toISOString().slice(0, 10);
+const sumarDias = (iso, n) => { const d = fUTC(iso); d.setUTCDate(d.getUTCDate() + n); return isoUTC(d); };
+function sumarMeses(iso, n) {
+  const [y, m, d] = iso.split('-').map(Number);
+  const ult = new Date(Date.UTC(y, m - 1 + n + 1, 0)).getUTCDate();
+  return isoUTC(new Date(Date.UTC(y, m - 1 + n, Math.min(d, ult))));
+}
+const fechaCorta = (iso) => fUTC(iso).toLocaleDateString('es-MX', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+const fechaDia = (iso) => fUTC(iso).toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
+const hoyLocal = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+function mesDelPlan(cfg, f) { if (!cfg || f < cfg.inicio) return 0; let n = 1; while (sumarMeses(cfg.inicio, n) <= f && n < 600) n++; return n; }
+// Meta de cada día del mes n del plan. El reparto por día de la semana mueve la meta entre días sin cambiar la del mes.
+function metasDelMes(cfg, n) {
+  const ini = sumarMeses(cfg.inicio, n - 1), fin = sumarDias(sumarMeses(cfg.inicio, n), -1);
+  const base = cfg.diarias && cfg.diarias[n - 1] != null ? Number(cfg.diarias[n - 1]) : null;
+  const sem = Array.isArray(cfg.semana) && cfg.semana.length === 7 ? cfg.semana.map(Number) : [100, 100, 100, 100, 100, 100, 100];
+  const dias = []; for (let f = ini; f <= fin; f = sumarDias(f, 1)) dias.push(f);
+  const peso = (f) => sem[(fUTC(f).getUTCDay() + 6) % 7];
+  const sp = dias.reduce((a, f) => a + peso(f), 0);
+  const metas = {}; dias.forEach((f) => { metas[f] = base == null ? null : Math.round((base * dias.length * peso(f)) / sp); });
+  const total = base == null ? null : dias.reduce((a, f) => a + metas[f], 0);
+  return { n, ini, fin, dias, metas, base, total };
+}
+function metaDeHoy(cfg, hoy) { const n = mesDelPlan(cfg, hoy); return n ? metasDelMes(cfg, n).metas[hoy] : null; }
+async function cargarMetas(silencioso) {
+  if (MT.cargando) return; MT.cargando = true;
+  try {
+    let hoy = hoyLocal();
+    let r = await api('pos_metas', { p_token: S.sesion.token, p_desde: hoy, p_hasta: hoy });
+    hoy = r.hoy; const cfg = r.metas;
+    if (cfg && cfg.inicio) {
+      const nHoy = mesDelPlan(cfg, hoy);
+      const n = MT.mes || Math.max(1, nHoy);
+      const M = metasDelMes(cfg, n);
+      const hasta = M.fin < hoy ? M.fin : hoy;
+      const desde = sumarDias(M.ini, -1);
+      if (hasta >= desde) r = await api('pos_metas', { p_token: S.sesion.token, p_desde: desde, p_hasta: hasta });
+    }
+    MT.data = r; MT.dias = {}; (r.dias || []).forEach((x) => { MT.dias[x.fecha] = x; }); MT.error = null;
+  } catch (e) { MT.error = e; if (!silencioso && !(e instanceof SinRed)) showErr(e); }
+  MT.cargando = false;
+  if ((S.vista === 'metas' || S.vista === 'tablero') && !$('#modal').innerHTML) render();
+}
+const ventaDia = (f) => { const x = MT.dias[f]; return x ? Number(x.caja) + Number(x.vimo) : 0; };
+// Diferencia contra la meta, en pesos y porcentaje, con su color
+function contraMeta(venta, meta) {
+  const dif = venta - meta, pct = meta > 0 ? Math.round((venta / meta) * 100) : 0;
+  const abajo = meta > 0 ? Math.round((-dif / meta) * 100) : 0;
+  return { dif, pct, abajo, ok: dif >= 0, color: dif >= 0 ? 'var(--green)' : 'var(--red)' };
+}
+const barraMeta = (pct, color = 'var(--ink)') => `<div style="height:10px;border-radius:99px;background:rgba(31,28,36,.12);overflow:hidden"><div style="height:100%;width:${Math.max(0, Math.min(100, pct))}%;background:${color};border-radius:99px"></div></div>`;
+
+function tileMetaTablero(T) {
+  const cfg = MT.data && MT.data.metas;
+  if (!MT.data && !MT.error) { cargarMetas(true); return ''; }
+  if (!cfg || !cfg.inicio) return `<button class="tile" data-vista="metas" style="border:0;text-align:left;background:var(--crema)"><span class="small muted">Metas de venta</span><span class="v" style="font-size:20px">Fijar metas ›</span><span class="small muted">Meta diaria y cuánto faltó</span></button>`;
+  const meta = metaDeHoy(cfg, MT.data.hoy);
+  if (meta == null) return `<button class="tile" data-vista="metas" style="border:0;text-align:left;background:var(--crema)"><span class="small muted">Metas de venta</span><span class="v" style="font-size:20px">Ver metas ›</span><span class="small muted">${MT.data.hoy < cfg.inicio ? 'El plan arranca el ' + fechaCorta(cfg.inicio) : 'Sin meta para este mes'}</span></button>`;
+  const v = Number(T.hoy.total) + Number((T.vimo_hoy && T.vimo_hoy.total) || 0); const c = contraMeta(v, meta);
+  return `<button class="tile" data-vista="metas" style="border:0;text-align:left;background:var(--crema)"><span class="small muted">Meta de hoy ${pesos(meta)}</span><span class="v">${c.pct}%</span>${barraMeta(c.pct, c.ok ? 'var(--green)' : 'var(--sol)')}<span class="small muted">${c.ok ? 'Meta cumplida' : 'Faltan ' + pesos(-c.dif)} · ver metas ›</span></button>`;
+}
+
+function vistaMetas() {
+  if (!MT.data) { if (!MT.cargando) cargarMetas(); return barraSuperior() + `<div class="empty">Cargando metas…</div>`; }
+  const D = MT.data, cfg = D.metas, hoy = D.hoy;
+  const ajustar = `<button class="btn" data-act="metas-ajustar">Ajustar metas</button>`;
+  if (!cfg || !cfg.inicio) {
+    return barraSuperior() + `<main class="wrap"><section class="sec stack" style="max-width:760px;margin:0 auto">
+      <div class="hero"><span class="label" style="color:var(--ink)">Metas de venta</span><div class="big" style="font-size:34px">Todavía no hay metas</div>
+      <span style="font-weight:700">Fija el día en que empieza el mes 1 del plan. Las metas diarias ya vienen del plan de negocios: ${pesos(METAS_PLAN[0])} diarios el mes 1, ${pesos(METAS_PLAN[1])} el mes 2 y así hasta ${pesos(METAS_PLAN[11])} el mes 12.</span>
+      <div><button class="btn dark" data-act="metas-ajustar">Fijar metas</button></div></div></section></main>`;
+  }
+  const nHoy = mesDelPlan(cfg, hoy);
+  const n = MT.mes || Math.max(1, nHoy);
+  const M = metasDelMes(cfg, n);
+  const nMax = Math.max((cfg.diarias || []).length, nHoy, 1);
+  const nav = `<div class="row" style="gap:6px"><button class="btn" data-act="metas-ant" ${n <= 1 ? 'disabled' : ''} aria-label="Mes anterior">‹</button><button class="btn" data-act="metas-sig" ${n >= nMax ? 'disabled' : ''} aria-label="Mes siguiente">›</button>${ajustar}</div>`;
+  const cab = `<div class="row between"><div class="stack" style="gap:2px"><h1 style="font-size:24px">Metas de venta</h1><span class="muted" style="font-weight:700">Mes ${n} del plan · ${fechaCorta(M.ini)} al ${fechaCorta(M.fin)}</span></div>${nav}</div>`;
+  if (nHoy === 0 && !MT.mes) {
+    return barraSuperior() + `<main class="wrap"><section class="sec stack">${cab}
+      <div class="hero"><span class="label" style="color:var(--ink)">Todavía no arranca</span><div class="big" style="font-size:34px">El plan empieza el ${fechaCorta(cfg.inicio)}</div>
+      <span style="font-weight:700">Ese día la meta es de ${M.base != null ? pesos(M.metas[cfg.inicio]) : 'sin definir'}, y la del mes 1 suma ${M.total != null ? pesos(M.total) : 'sin definir'}.</span></div></section></main>`;
+  }
+  if (M.base == null) {
+    return barraSuperior() + `<main class="wrap"><section class="sec stack">${cab}<div class="card pad"><div class="empty">El mes ${n} no tiene meta. Agrégala en Ajustar metas.</div></div></section></main>`;
+  }
+  const hasta = M.fin < hoy ? M.fin : hoy;
+  const pasados = M.dias.filter((f) => f <= hasta);
+  const cerrados = pasados.filter((f) => f < hoy);
+  const vendidoMes = pasados.reduce((a, f) => a + ventaDia(f), 0);
+  const metaCerrados = cerrados.reduce((a, f) => a + M.metas[f], 0), ventaCerrados = cerrados.reduce((a, f) => a + ventaDia(f), 0);
+  const cumplidos = cerrados.filter((f) => ventaDia(f) >= M.metas[f]).length;
+  const mesC = contraMeta(vendidoMes, M.total);
+  const bloques = [];
+  // Ayer
+  const ayer = sumarDias(hoy, -1);
+  if (n === nHoy && ayer >= cfg.inicio) {
+    const mAyer = metaDeHoy(cfg, ayer);
+    if (mAyer != null) {
+      const v = ventaDia(ayer), c = contraMeta(v, mAyer);
+      bloques.push(`<div class="hero" style="background:${c.ok ? 'var(--green-bg)' : 'var(--rosa)'}"><span class="label" style="color:var(--ink)">Ayer, ${fechaDia(ayer)}</span>
+        <div class="big" style="font-size:42px">${pesos(v)}</div>
+        <span style="font-weight:800;font-size:17px">${c.ok ? `Pasamos la meta de ${pesos(mAyer)} por ${pesos(c.dif)}, ${c.pct - 100}% arriba.` : `La meta era ${pesos(mAyer)}. Faltaron ${pesos(-c.dif)}, ${c.abajo}% abajo.`}</span>
+        <div class="mini"><div>Meta<b>${pesos(mAyer)}</b></div><div>Cierre<b>${pesos(v)}</b></div><div>${c.ok ? 'Arriba' : 'Faltó'}<b style="color:${c.color}">${c.ok ? '+' : '−'}${pesos(Math.abs(c.dif))}</b></div></div></div>`);
+    }
+  }
+  // Hoy
+  if (n === nHoy) {
+    const mHoy = M.metas[hoy], v = ventaDia(hoy), c = contraMeta(v, mHoy);
+    bloques.push(`<div class="card pad stack" style="gap:8px"><div class="row between"><span class="label">Hoy, ${fechaDia(hoy)} · en curso</span><span class="small muted" style="font-weight:700">Actualizado ${hora(D.actualizado)}</span></div>
+      <div class="row between" style="align-items:baseline"><span class="disp" style="font-size:34px">${pesos(v)}</span><span class="muted" style="font-weight:800">de ${pesos(mHoy)} · ${c.pct}%</span></div>
+      ${barraMeta(c.pct, c.ok ? 'var(--green)' : 'var(--sol)')}
+      <span style="font-weight:700">${c.ok ? `Meta cumplida, vamos ${pesos(c.dif)} arriba.` : `Faltan ${pesos(-c.dif)} para la meta de hoy.`}</span></div>`);
+  }
+  // Mes
+  const restantes = M.dias.filter((f) => f >= hoy).length;
+  const falta = Math.max(0, M.total - vendidoMes);
+  const porDia = restantes ? falta / restantes : 0;
+  const ritmo = contraMeta(ventaCerrados, metaCerrados);
+  const terminado = M.fin < hoy;
+  bloques.push(`<div class="card pad stack" style="gap:10px"><span class="label">${terminado ? `Cómo cerró el mes ${n}` : hoy < M.ini ? `Meta del mes ${n}` : `Mes ${n} hasta hoy`}</span>
+    <div class="row between" style="align-items:baseline"><span class="disp" style="font-size:30px">${pesos(vendidoMes)}</span><span class="muted" style="font-weight:800">de ${pesos(M.total)} · ${mesC.pct}%</span></div>
+    ${barraMeta(mesC.pct, mesC.ok ? 'var(--green)' : 'var(--ink)')}
+    <div class="tiles">
+      ${cerrados.length ? `<div class="tile" style="background:var(--soft);box-shadow:none"><span class="small muted">Contra lo que debíamos llevar</span><span class="v" style="color:${ritmo.color}">${ritmo.ok ? '+' : '−'}${pesos(Math.abs(ritmo.dif))}</span><span class="small muted">${ritmo.ok ? `${ritmo.pct - 100}% arriba` : `${ritmo.abajo}% abajo`} de ${pesos(metaCerrados)} en ${cerrados.length} ${cerrados.length === 1 ? 'día' : 'días'}</span></div>` : ''}
+      ${cerrados.length ? `<div class="tile" style="background:var(--soft);box-shadow:none"><span class="small muted">Días con meta cumplida</span><span class="v">${cumplidos} de ${cerrados.length}</span></div>` : ''}
+      ${!terminado && restantes ? `<div class="tile" style="background:var(--soft);box-shadow:none"><span class="small muted">Para llegar a la meta del mes</span><span class="v">${falta > 0 ? pesos(porDia) : 'Lograda'}</span><span class="small muted">${falta > 0 ? `diarios en los ${restantes} ${restantes === 1 ? 'día que queda' : 'días que quedan'}${hoy >= M.ini ? ', contando hoy' : ''}` : `vamos ${pesos(vendidoMes - M.total)} arriba`}</span></div>` : ''}
+    </div></div>`);
+  const filas = [...pasados].reverse().map((f) => {
+    const v = ventaDia(f), m = M.metas[f], c = contraMeta(v, m), x = MT.dias[f] || {}, enCurso = f === hoy;
+    return `<tr><th scope="row" style="font-weight:800;white-space:nowrap">${enCurso ? 'Hoy' : fechaDia(f)}</th><td class="r">${pesos(m)}</td>
+      <td class="r" style="font-weight:800">${pesos(v)}${Number(x.vimo) ? `<div class="small muted" style="font-weight:600">Vimo ${pesos(x.vimo)}</div>` : ''}</td>
+      <td class="r" style="font-weight:800;color:${enCurso ? 'var(--muted)' : c.color}">${c.dif >= 0 ? '+' : '−'}${pesos(Math.abs(c.dif))}</td>
+      <td class="r" style="min-width:96px"><div style="font-weight:800;color:${enCurso ? 'var(--muted)' : c.color}">${c.pct}%</div>${barraMeta(c.pct, enCurso ? 'var(--line2)' : c.ok ? 'var(--green)' : 'var(--coral)')}</td></tr>`;
+  }).join('');
+  const tabla = `<div class="stack" style="gap:8px"><span class="label">Día por día</span><div class="card" style="overflow-x:auto">${filas ? `<table class="t" style="min-width:520px"><thead><tr><th scope="col">Día</th><th scope="col" class="r">Meta</th><th scope="col" class="r">Cierre</th><th scope="col" class="r">Diferencia</th><th scope="col" class="r">De la meta</th></tr></thead><tbody>${filas}</tbody></table>` : '<div class="empty">Este mes todavía no empieza.</div>'}</div>
+    <p class="small muted" style="margin:0;font-weight:600">El cierre de cada día suma lo cobrado en caja y los pedidos de Vimo que salieron, de las 12 am a las 11:59 pm. Las ventas canceladas no cuentan.</p></div>`;
+  return barraSuperior() + `<main class="wrap"><section class="sec stack">${cab}${bloques.join('')}${tabla}</section></main>`;
+}
+
+function modalMetas() {
+  const cfg = (MT.data && MT.data.metas) || {};
+  const diarias = cfg.diarias && cfg.diarias.length ? cfg.diarias.slice() : METAS_PLAN.slice();
+  while (diarias.length < 12) diarias.push(diarias[diarias.length - 1] || 0);
+  const sem = Array.isArray(cfg.semana) && cfg.semana.length === 7 ? cfg.semana : [100, 100, 100, 100, 100, 100, 100];
+  modal(`<h2>Ajustar metas</h2>
+    <label class="field">Día en que empieza el mes 1 del plan<input type="date" id="mt-inicio" value="${esc(cfg.inicio || '')}"></label>
+    <div class="stack" style="gap:6px"><div class="row between"><b>Meta diaria de cada mes</b><button class="btn" id="mt-plan" style="min-height:36px;padding:6px 12px">Usar las del plan</button></div>
+      <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px">${diarias.map((v, i) => `<label class="field" style="font-size:13px">Mes ${i + 1}<input type="number" inputmode="numeric" min="0" step="50" class="mt-d" value="${Number(v)}"></label>`).join('')}</div></div>
+    <div class="stack" style="gap:6px"><b>Reparto por día de la semana</b>
+      <span class="small muted" style="font-weight:600">100 es un día normal. Si el sábado vende más, ponle 150; si el lunes vende menos, 70. La meta del mes no cambia, solo se reparte distinto.</span>
+      <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px">${DIAS_SEM.map((d, i) => `<label class="field" style="font-size:13px">${d.slice(0, 3)}<input type="number" inputmode="numeric" min="10" max="500" step="10" class="mt-s" value="${Number(sem[i])}"></label>`).join('')}</div></div>
+    <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn dark" id="mt-guardar">Guardar metas</button></div>`);
+  $('#mt-plan').onclick = () => { document.querySelectorAll('.mt-d').forEach((el, i) => { el.value = METAS_PLAN[i] ?? METAS_PLAN[11]; }); };
+  $('#mt-guardar').onclick = async () => {
+    const inicio = $('#mt-inicio').value;
+    if (!inicio) return toast('Pon el día en que empieza el mes 1', true);
+    const d = [...document.querySelectorAll('.mt-d')].map((el) => Math.max(0, Math.round(Number(el.value) || 0)));
+    const s = [...document.querySelectorAll('.mt-s')].map((el) => Math.min(500, Math.max(10, Math.round(Number(el.value) || 100))));
+    $('#mt-guardar').disabled = true;
+    try {
+      await api('pos_metas_guardar', { p_token: S.sesion.token, p_metas: { inicio, diarias: d, semana: s } });
+      cerrarModal(); toast('Metas guardadas'); MT.data = null; MT.mes = null; render();
+    } catch (e) { showErr(e); $('#mt-guardar').disabled = false; }
+  };
 }
 
 
@@ -1946,7 +2122,7 @@ document.addEventListener('click', async (ev) => {
     else if (pinLogin.length < 6) pinLogin += d.lpin;
     return render();
   }
-  if (d.vista) { S.vista = d.vista; if (d.vista === 'inventario') { CT.data = null; CT.reporte = null; } if (d.vista === 'tareas') TA.hoy = null; if (d.vista === 'tablero') S.tablero = null; if (d.vista === 'admin') S.admin = null; if (d.vista === 'caja') refrescar(true); return render(); }
+  if (d.vista) { S.vista = d.vista; if (d.vista === 'inventario') { CT.data = null; CT.reporte = null; } if (d.vista === 'tareas') TA.hoy = null; if (d.vista === 'tablero') S.tablero = null; if (d.vista === 'metas') { MT.data = null; MT.mes = null; } if (d.vista === 'admin') S.admin = null; if (d.vista === 'caja') refrescar(true); return render(); }
   if (d.add) return agregar(d.add);
   if (d.cat) { S.categoria = d.cat; S.filtro = ''; return render(); }
   if (d.mas) { S.ticket[+d.mas].cantidad++; return render(); }
@@ -2005,6 +2181,8 @@ document.addEventListener('click', async (ev) => {
   }
   switch (d.act) {
     case 'cerrar': return cerrarModal();
+    case 'metas-ajustar': return modalMetas();
+    case 'metas-ant': case 'metas-sig': { const cfg = MT.data && MT.data.metas; if (!cfg) return; const base = MT.mes || Math.max(1, mesDelPlan(cfg, MT.data.hoy)); MT.mes = Math.max(1, base + (d.act === 'metas-sig' ? 1 : -1)); MT.data = { ...MT.data }; return cargarMetas(); }
     case 'salir': return salir();
     case 'guardar-llave': {
       // Acepta la llave aunque venga con comillas, espacios, saltos de línea o dentro de un enlace
