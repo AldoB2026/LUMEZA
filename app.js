@@ -1012,7 +1012,7 @@ function vistaMetas() {
       <td class="r" style="min-width:96px"><div style="font-weight:800;color:${enCurso ? 'var(--muted)' : c.color}">${c.pct}%</div>${barraMeta(c.pct, enCurso ? 'var(--line2)' : c.ok ? 'var(--green)' : 'var(--coral)')}</td></tr>`;
   }).join('');
   const tabla = `<div class="stack" style="gap:8px"><span class="label">Día por día</span><div class="card" style="overflow-x:auto">${filas ? `<table class="t" style="min-width:520px"><thead><tr><th scope="col">Día</th><th scope="col" class="r">Meta</th><th scope="col" class="r">Cierre</th><th scope="col" class="r">Diferencia</th><th scope="col" class="r">De la meta</th></tr></thead><tbody>${filas}</tbody></table>` : '<div class="empty">Este mes todavía no empieza.</div>'}</div>
-    <p class="small muted" style="margin:0;font-weight:600">El cierre de cada día suma lo cobrado en caja y los pedidos de Vimo que salieron, de las 12 am a las 11:59 pm. Las ventas canceladas no cuentan.</p></div>`;
+    <p class="small muted" style="margin:0;font-weight:600">El cierre de cada día suma lo cobrado en caja y los pedidos de Vimo que salieron, de las 12 am a las 11:59 pm. Las ventas canceladas no cuentan y las devoluciones se restan.</p></div>`;
   return barraSuperior() + `<main class="wrap"><section class="sec stack">${cab}${bloques.join('')}${graficasMetas(M, hoy)}${tabla}</section></main>`;
 }
 
