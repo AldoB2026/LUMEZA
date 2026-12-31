@@ -500,7 +500,7 @@ function precioDe(l) {
 function importeDe(l) { return Math.round((l.tipo === 'devolucion_envase' ? -1 : 1) * precioDe(l) * l.cantidad * 100) / 100; }
 // Promociones por grupo (cubetas): mismas reglas que la base, usa primero las piezas más caras
 function promosTicket() {
-  const promos = (S.promos || []).filter((x) => x.activo !== false).slice().sort((a, b) => b.cantidad - a.cantidad || a.precio - b.precio);
+  const promos = (S.promos || []).filter((x) => x.activo !== false && x.donde !== 'dingo').slice().sort((a, b) => b.cantidad - a.cantidad || a.precio - b.precio);
   const usados = {}; const out = [];
   const prod = S.ticket.map((l, i) => ({ l, i })).filter((x) => x.l.tipo === 'producto');
   for (const pr of promos) {
@@ -1946,7 +1946,7 @@ function resumenEvento(e) {
   if (e.tipo === 'abono_cliente') return `${d.cliente} abonó ${mxn(d.monto)} (${d.metodo}) · debe ${mxn(d.saldo)}`;
   if (e.tipo === 'cliente_guardado') return `${d.nombre} · límite ${mxn(d.limite)}`;
   if (e.tipo === 'cliente_precio') return Number(d.descuento_pct) > 0 ? `${d.nombre} · precio mayorista ${pct2(d.descuento_pct)} % menos` : `${d.nombre} · sin precio mayorista`;
-  if (e.tipo === 'promo_guardada') return `${d.nombre}: ${d.cantidad} por ${mxn(d.precio)}${d.activo === false ? ' (apagada)' : ''}`;
+  if (e.tipo === 'promo_guardada') return `${d.nombre}: ${d.cantidad} por ${mxn(d.precio)}${d.donde && d.donde !== 'tienda' ? ` · ${{ dingo: 'solo Dingo', ambos: 'tienda y Dingo' }[d.donde]}` : ''}${d.activo === false ? ' (apagada)' : ''}`;
   if (e.tipo === 'precios_cantidad') return d.producto ? `${d.producto}` : '';
   if (e.tipo === 'config_cambiada' && d.alcohol) return d.alcohol.activo ? `Alcohol de ${d.alcohol.desde} a ${d.alcohol.hasta}` : 'Horario de alcohol apagado';
   if (d.motivo) return d.motivo;
@@ -2166,7 +2166,8 @@ function vistaPedido() {
 }
 
 // ---------- Promociones ----------
-const PR = { data: null };
+const PR = { data: null, filtro: 'todas' };
+const DONDE = { tienda: 'Solo en la tienda', dingo: 'Solo en Dingo', ambos: 'En la tienda y en Dingo' };
 async function cargarPromos() {
   try { PR.data = await api('pos_promos', { p_token: S.sesion.token }); S.promos = PR.data.filter((x) => x.activo); store.set('promos', S.promos); } catch (e) { showErr(e); }
   if (S.vista === 'admin' && S.adminTab === 'promos') render();
@@ -2174,11 +2175,17 @@ async function cargarPromos() {
 function vistaPromos() {
   if (!PR.data) { setTimeout(cargarPromos, 0); return '<div class="empty">Cargando…</div>'; }
   const prods = new Map((S.admin?.productos || []).map((p) => [p.id, p]));
+  const enDingo = (x) => (x.donde || 'tienda') !== 'tienda';
+  const enTienda = (x) => (x.donde || 'tienda') !== 'dingo';
+  const lista = PR.data.filter((x) => PR.filtro === 'dingo' ? enDingo(x) : PR.filtro === 'tienda' ? enTienda(x) : true);
+  const nDingo = PR.data.filter((x) => x.activo && enDingo(x)).length;
   return `<div class="row between"><h2 style="font-size:20px">Promociones</h2><button class="btn primary" data-act="promo-nueva">Agregar promoción</button></div>
-    <p class="muted" style="margin:0;font-weight:600">Para cubetas y combos: “6 cervezas de estas por $120”. Se pueden mezclar los productos de la lista. La caja la aplica sola cuando conviene.</p>
-    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col">Promoción</th><th scope="col" class="r">Piezas</th><th scope="col" class="r">Precio</th><th scope="col">Estado</th><th scope="col"><br></th></tr></thead><tbody>
-    ${PR.data.map((x) => `<tr style="${x.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:600">${esc(x.nombre)}<br><span class="small muted">${x.productos.map((id) => esc(prods.get(id)?.nombre || '')).filter(Boolean).slice(0, 4).join(', ')}${x.productos.length > 4 ? ` y ${x.productos.length - 4} más` : ''}</span></th>
-      <td class="r">${x.cantidad}</td><td class="r">${mxn(x.precio)}</td><td>${x.activo ? 'Activa' : '<span class="muted">Apagada</span>'}</td><td class="r"><button class="btn" data-promo="${x.id}">Editar</button></td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">Sin promociones.</div></td></tr>'}
+    <p class="muted" style="margin:0;font-weight:600">Para cubetas y combos: “6 cervezas de estas por $120”. Se pueden mezclar los productos de la lista. Con 1 pieza es un precio rebajado. Se aplican solas donde elijas: en la caja, en Dingo o en los dos.</p>
+    <div class="row" style="gap:6px;flex-wrap:wrap">${[['todas', 'Todas'], ['tienda', 'En la tienda'], ['dingo', `En Dingo (${nDingo})`]].map(([v, l]) => `<button class="chip ${PR.filtro === v ? 'on' : ''}" data-prfiltro="${v}">${l}</button>`).join('')}</div>
+    ${PR.filtro === 'dingo' ? '<p class="small muted" style="margin:0">Las promociones de Dingo llegan a la app en menos de un minuto: el cliente ve el precio rebajado o la etiqueta “2 por $40”, y el descuento se resta solo en su pedido. El descuento lo pone la tienda.</p>' : ''}
+    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col">Promoción</th><th scope="col" class="r">Piezas</th><th scope="col" class="r">Precio</th><th scope="col">Dónde</th><th scope="col">Estado</th><th scope="col"><br></th></tr></thead><tbody>
+    ${lista.map((x) => `<tr style="${x.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:600">${esc(x.nombre)}<br><span class="small muted">${x.productos.map((id) => esc(prods.get(id)?.nombre || '')).filter(Boolean).slice(0, 4).join(', ')}${x.productos.length > 4 ? ` y ${x.productos.length - 4} más` : ''}</span></th>
+      <td class="r">${x.cantidad}</td><td class="r">${mxn(x.precio)}</td><td>${{ tienda: 'Tienda', dingo: 'Dingo', ambos: 'Tienda y Dingo' }[x.donde || 'tienda']}</td><td>${x.activo ? 'Activa' : '<span class="muted">Apagada</span>'}</td><td class="r"><button class="btn" data-promo="${x.id}">Editar</button></td></tr>`).join('') || `<tr><td colspan="6"><div class="empty">${PR.filtro === 'dingo' ? 'Sin promociones en Dingo. Agrega una y en “Dónde aplica” elige Dingo.' : 'Sin promociones.'}</div></td></tr>`}
     </tbody></table></div>
     <p class="small muted" style="margin:0">Para un precio de mayoreo de un solo producto (por ejemplo desde 6 piezas), usa “Precio por cantidad” dentro del producto.</p>`;
 }
@@ -2188,8 +2195,9 @@ function formPromo(x) {
   modal(`<h2>${x ? 'Editar promoción' : 'Nueva promoción'}</h2>
     <label class="field">Nombre<input id="pr-nombre" maxlength="80" value="${esc(x?.nombre || '')}" placeholder="Ej. Cubeta Corona 6 por $120"></label>
     <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
-      <label class="field">Cuántas piezas<input id="pr-cant" type="number" min="2" max="100" step="1" inputmode="numeric" value="${x?.cantidad ?? 6}"></label>
+      <label class="field">Cuántas piezas<input id="pr-cant" type="number" min="1" max="100" step="1" inputmode="numeric" value="${x?.cantidad ?? 6}"></label>
       <label class="field">Precio de todas<input id="pr-precio" type="number" min="0" step="0.5" inputmode="decimal" value="${x?.precio ?? ''}"></label></div>
+    <label class="field">Dónde aplica<select id="pr-donde">${Object.entries(DONDE).map(([v, l]) => `<option value="${v}" ${(x?.donde || (PR.filtro === 'dingo' ? 'dingo' : 'tienda')) === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
     ${x ? `<label class="row"><input type="checkbox" id="pr-activo" ${x.activo ? 'checked' : ''}> Activa</label>` : ''}
     <span class="label">Productos que entran (<span id="pr-n">${elegidos.size}</span>)</span>
     <input id="pr-buscar" class="search" type="text" placeholder="Filtra por nombre…" autocomplete="off" style="padding-left:14px">
@@ -2201,7 +2209,7 @@ function formPromo(x) {
     const lista = [...document.querySelectorAll('[data-prp]:checked')].map((i) => i.dataset.prp);
     try {
       await api('pos_admin_promo', { p_token: S.sesion.token, p_id: x?.id || null, p_nombre: $('#pr-nombre').value, p_cantidad: Number($('#pr-cant').value),
-        p_precio: Number($('#pr-precio').value), p_activo: x ? $('#pr-activo').checked : true, p_productos: lista });
+        p_precio: Number($('#pr-precio').value), p_activo: x ? $('#pr-activo').checked : true, p_productos: lista, p_donde: $('#pr-donde').value });
       cerrarModal(); toast('Promoción guardada'); PR.data = null; render();
     } catch (e) { showErr(e); }
   };
@@ -2390,6 +2398,7 @@ document.addEventListener('click', async (ev) => {
   if (d.clmovs) return verMovsCliente(CL.data.find((x) => x.id === d.clmovs));
   if (d.admintab) { S.adminTab = d.admintab; if (d.admintab === 'faltantes') { S.falt = null; S.faltMes = null; } return render(); }
   if (d.exfiltro) { S.ex.filtro = d.exfiltro; return render(); }
+  if (d.prfiltro) { PR.filtro = d.prfiltro; return render(); }
   if (d.excat !== undefined) { S.ex.cat = d.excat; return render(); }
   if (d.entrada) return verEntrada(d.entrada);
   if (d.verfoto) return verFoto(ev.target.src, 'Ticket');
