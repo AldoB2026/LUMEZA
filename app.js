@@ -123,6 +123,7 @@ const S = {
   productos: store.get('productos', []),
   promos: store.get('promos', []),      // promociones por grupo activas (cubetas)
   ticket: [],                          // [{tipo, producto_id, nombre, precio, cantidad} | {tipo:'descuento', solicitud_id, monto, motivo}]
+  precioEsp: null,                     // cliente con precio mayorista elegido en la caja {id, nombre, pct}
   filtro: '', categoria: '__rapidos',
   online: true,
   tablero: null, admin: null, adminTab: 'usuarios',
@@ -220,7 +221,7 @@ function leerLlaveDeUrl() {
 function salir(silencioso = false) {
   const tok = S.sesion && S.sesion.token;
   G.tarea = null; G.visible = false; S.ubicBloqueo = null; S.requiereUbic = false; pintarTarea();
-  S.sesion = null; S.estado = null; S.ticket = []; S.tablero = null; S.admin = null; store.del('sesion');
+  S.sesion = null; S.estado = null; S.ticket = []; S.precioEsp = null; S.tablero = null; S.admin = null; store.del('sesion');
   if (tok && !silencioso) api('pos_logout', { p_token: tok }).catch(() => {});
   cerrarModal(); render();
 }
@@ -491,7 +492,10 @@ function precioDe(l) {
   if (l.tipo !== 'producto') return Number(l.precio);
   const p = S.productos.find((x) => x.id === l.producto_id);
   const t = ((p && p.precios) || []).filter((x) => Number(x.desde) <= l.cantidad).sort((a, b) => b.desde - a.desde)[0];
-  return t ? Number(t.precio) : Number(l.precio);
+  const base = t ? Number(t.precio) : Number(l.precio);
+  // Precio mayorista del cliente elegido: mismo redondeo que la base
+  const pct = S.precioEsp ? Number(S.precioEsp.pct) : 0;
+  return pct > 0 ? Math.round(base * (1 - pct / 100) * 100 + 1e-6) / 100 : base;
 }
 function importeDe(l) { return Math.round((l.tipo === 'devolucion_envase' ? -1 : 1) * precioDe(l) * l.cantidad * 100) / 100; }
 // Promociones por grupo (cubetas): mismas reglas que la base, usa primero las piezas más caras
@@ -527,17 +531,19 @@ function panelTicket() {
     const dev = l.tipo === 'devolucion_envase';
     const etq = { devolucion_envase: 'Devolución de envase · ', deposito_envase: 'Depósito de envase · ', canje_envase: 'Trae envase vacío · ' }[l.tipo] || '';
     const pu = precioDe(l);
-    return `<div class="linea ${S.flash === i ? 'flash' : ''}"><div><div class="nom">${esc(l.nombre)}</div><div class="sub ${dev ? 'dev' : ''}">${etq}${mxn(pu)} c/u${l.tipo === 'producto' && pu < Number(l.precio) ? ' · precio por cantidad' : ''}</div></div>
+    return `<div class="linea ${S.flash === i ? 'flash' : ''}"><div><div class="nom">${esc(l.nombre)}</div><div class="sub ${dev ? 'dev' : ''}">${etq}${mxn(pu)} c/u${l.tipo === 'producto' && S.precioEsp ? ' · precio mayorista' : l.tipo === 'producto' && pu < Number(l.precio) ? ' · precio por cantidad' : ''}</div></div>
       <div class="imp">${mxn(importeDe(l))}</div>
       <div class="ctl"><span class="qty"><button data-menos="${i}" aria-label="Uno menos">−</button><b>${l.cantidad}</b><button data-mas="${i}" aria-label="Uno más">+</button></span>
       <button class="quitar" data-quitar="${i}" aria-label="Quitar ${esc(l.nombre)}">${ico('x')}Quitar</button></div></div>`;
   }).join('') + promosTicket().map((x) => `<div class="linea"><div><div class="nom">Promo: ${esc(x.nombre)}${x.k > 1 ? ` ×${x.k}` : ''}</div><div class="sub">Se aplica sola</div></div><div class="imp">${mxn(-x.monto)}</div><div class="ctl"><span></span><span></span></div></div>`).join('');
+  const pe = S.precioEsp ? `<div class="linea"><div><div class="nom">Precio mayorista: ${esc(S.precioEsp.nombre)}</div><div class="sub">${pct2(S.precioEsp.pct)} % menos en todo · los dueños reciben aviso</div></div><div class="imp"></div>
+      <div class="ctl"><span></span><button class="quitar" data-act="quitar-precio-esp">${ico('x')}Quitar</button></div></div>` : '';
   return `<div class="ticket-h"><h2>Ticket</h2>${hay ? `<button class="vaciar" data-act="vaciar">Vaciar</button>` : `<span class="small muted" style="font-weight:700">${esc(S.sesion.usuario.nombre)}</span>`}</div>
-    ${hay ? `<div class="lineas">${lineas}</div>` : `<div class="ticket-vacio"><div class="marco">${ico('scan')}</div><b style="color:var(--ink);font-size:16px">Listo para vender</b><span class="small">Escanea un código o toca un producto.</span>${S.ultimaVenta ? `<button class="btn" data-act="ticket-ultima" style="margin-top:10px">${ico('recibo')}Ticket de la venta #${S.ultimaVenta.folio}</button>` : ''}</div>`}
+    ${pe}${hay ? `<div class="lineas">${lineas}</div>` : `<div class="ticket-vacio"><div class="marco">${ico('scan')}</div><b style="color:var(--ink);font-size:16px">Listo para vender</b><span class="small">Escanea un código o toca un producto.</span>${S.ultimaVenta ? `<button class="btn" data-act="ticket-ultima" style="margin-top:10px">${ico('recibo')}Ticket de la venta #${S.ultimaVenta.folio}</button>` : ''}</div>`}
     <div class="ticket-f">
       <div class="pagos"><button data-pagar="tarjeta" ${hay && tot > 0 ? '' : 'disabled'}>Tarjeta</button><button data-pagar="transferencia" ${hay && tot > 0 ? '' : 'disabled'}>Transferencia</button>
         <button data-pagar="mixto" ${hay && tot > 0 ? '' : 'disabled'}>Pago mixto</button><button data-pagar="fiado" ${hay && tot > 0 ? '' : 'disabled'}>Fiado</button></div>
-      <div class="extras"><button data-act="pedir-cancelacion">Cancelar ticket</button><button data-act="devolver-producto">Devolver producto</button><button data-act="pedir-descuento">Pedir descuento</button></div>
+      <div class="extras"><button data-act="pedir-cancelacion">Cancelar ticket</button><button data-act="devolver-producto">Devolver producto</button><button data-act="pedir-descuento">Pedir descuento</button><button class="pm" data-act="precio-mayorista">Precio mayorista</button></div>
     </div>`;
 }
 
@@ -574,11 +580,12 @@ async function pagar(metodo) {
     p_client_uuid: uuid(), p_metodo: metodo, p_creado_cliente: new Date().toISOString(),
     p_lineas: S.ticket.map((l) => (l.tipo === 'descuento' ? { tipo: 'descuento', solicitud_id: l.solicitud_id } : { tipo: l.tipo, producto_id: l.producto_id, cantidad: l.cantidad })),
   };
+  if (S.precioEsp) venta.p_lineas.push({ tipo: 'precio_especial', cliente_id: S.precioEsp.id });
   if (pagos) venta.p_pagos = pagos;
   if (cliente) venta.p_cliente = cliente.id;
   // Para volver a mostrar el ticket después
   const copia = {
-    creado_en: venta.p_creado_cliente, metodo, pagos, cliente: cliente && cliente.nombre,
+    creado_en: venta.p_creado_cliente, metodo, pagos, cliente: cliente && cliente.nombre, precio_esp: S.precioEsp && S.precioEsp.nombre,
     lineas: S.ticket.map((l) => (l.tipo === 'descuento' ? { descripcion: 'Descuento: ' + l.motivo, cantidad: 1, importe: -l.monto }
       : { descripcion: l.nombre, cantidad: l.cantidad, importe: importeDe(l), tipo: l.tipo }))
       .concat(promosTicket().map((x) => ({ descripcion: 'Promo: ' + x.nombre, cantidad: x.k, importe: -x.monto }))),
@@ -589,11 +596,11 @@ async function pagar(metodo) {
     S.ultimaVenta = { ...copia, folio: r.folio, total: r.total };
   } catch (e) {
     if (e instanceof SinRed && metodo === 'fiado') return toast('Sin internet no se puede fiar. Cobra de otra forma o espera la señal.', true);
-    if (e instanceof SinRed && !venta.p_lineas.some((l) => l.tipo === 'descuento')) {
+    if (e instanceof SinRed && !venta.p_lineas.some((l) => l.tipo === 'descuento')) {  // con precio mayorista sí se guarda; el aviso llega al enviarse
       cola.agregar(venta); toast('Sin internet: la venta se guardó y se enviará sola.'); S.ultimaVenta = null;
     } else return showErr(e);
   }
-  S.ticket = []; S.ultimo = null; refrescar();
+  S.ticket = []; S.precioEsp = null; S.ultimo = null; refrescar();
 }
 
 // Pago mixto: parte en efectivo, parte con tarjeta o transferencia
@@ -632,6 +639,24 @@ async function elegirCliente(total, { abono = false } = {}) {
   });
 }
 
+// Precio mayorista: la cajera elige a un cliente al que los dueños le pusieron descuento
+function pct2(n) { return Number(n).toLocaleString('es-MX', { maximumFractionDigits: 2 }); }
+async function elegirPrecioEsp() {
+  let L;
+  try { L = await api('pos_clientes', { p_token: S.sesion.token }); } catch (e) { return showErr(e); }
+  L = L.filter((c) => c.activo && Number(c.descuento_pct) > 0);
+  if (!L.length) return toast('Ningún cliente tiene precio mayorista. Un dueño lo pone en Administración › Clientes.', true);
+  modal(`<h2>Precio mayorista</h2><p class="muted" style="margin:0">Elige al cliente. Los dueños reciben un aviso con el ticket.</p>
+    <div class="stack" style="gap:6px;max-height:55vh;overflow:auto">${L.map((c) => `<button class="btn" data-pe="${c.id}" style="justify-content:space-between;min-height:56px"><b>${esc(c.nombre)}</b>
+      <span class="small" style="font-weight:700">${pct2(c.descuento_pct)} % menos</span></button>`).join('')}</div>
+    <button class="btn" id="pe-no">Regresar</button>`);
+  $('#modal').querySelectorAll('[data-pe]').forEach((b) => (b.onclick = () => {
+    const c = L.find((x) => x.id === b.dataset.pe); cerrarModal();
+    S.precioEsp = { id: c.id, nombre: c.nombre, pct: Number(c.descuento_pct) }; render();
+  }));
+  $('#pe-no').onclick = () => cerrarModal();
+}
+
 // Al agregar una retornable: ¿trae el envase vacío o se cobra el depósito?
 function preguntarEnvase(p) {
   const e = S.productos.find((x) => x.id === p.envase_id); if (!e) return;
@@ -651,7 +676,7 @@ function textoTicket(v) {
     .map((x) => `${Number(x.cantidad)} x ${x.descripcion}  ${mxn(x.importe)}`);
   const pag = v.metodo === 'mixto' && v.pagos ? Object.entries(v.pagos).filter(([, m]) => Number(m) > 0).map(([k, m]) => `  ${k}: ${mxn(m)}`) : [];
   return [neg, `Ticket #${v.folio} · ${new Date(v.creado_en).toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}`, '',
-    ...l, '', `TOTAL ${mxn(v.total)}`, `Pago: ${metodo}${v.cliente ? ' · ' + v.cliente : ''}`, ...pag,
+    ...l, ...(v.precio_esp ? ['', `Precio mayorista: ${v.precio_esp}`] : []), '', `TOTAL ${mxn(v.total)}`, `Pago: ${metodo}${v.cliente ? ' · ' + v.cliente : ''}`, ...pag,
     ...(Number(v.devuelto) > 0 ? [`Devuelto: ${mxn(v.devuelto)}`] : []), '', '¡Gracias por su compra!'].join('\n');
 }
 function verTicket(v) {
@@ -813,7 +838,7 @@ async function recibirTurno() {
   try {
     const r = await api('pos_recibir_turno', { p_token: S.sesion.token, p_pin_entrante: pin });
     S.sesion = { token: r.token, usuario: r.usuario, negocio: r.negocio }; store.set('sesion', S.sesion);
-    CAMBIO = null; S.vista = 'caja'; S.ticket = [];
+    CAMBIO = null; S.vista = 'caja'; S.ticket = []; S.precioEsp = null;
     toast(`Turno recibido por ${r.usuario.nombre} con ${mxn(r.fondo)}`); await refrescar();
   } catch (e) { showErr(e); }
 }
@@ -1781,6 +1806,7 @@ function resumenEvento(e) {
   if (e.tipo === 'paquete_definido') return `${d.paquete} trae ${d.piezas} ${d.pieza}`;
   if (e.tipo === 'abono_cliente') return `${d.cliente} abonó ${mxn(d.monto)} (${d.metodo}) · debe ${mxn(d.saldo)}`;
   if (e.tipo === 'cliente_guardado') return `${d.nombre} · límite ${mxn(d.limite)}`;
+  if (e.tipo === 'cliente_precio') return Number(d.descuento_pct) > 0 ? `${d.nombre} · precio mayorista ${pct2(d.descuento_pct)} % menos` : `${d.nombre} · sin precio mayorista`;
   if (e.tipo === 'promo_guardada') return `${d.nombre}: ${d.cantidad} por ${mxn(d.precio)}${d.activo === false ? ' (apagada)' : ''}`;
   if (e.tipo === 'precios_cantidad') return d.producto ? `${d.producto}` : '';
   if (e.tipo === 'config_cambiada' && d.alcohol) return d.alcohol.activo ? `Alcohol de ${d.alcohol.desde} a ${d.alcohol.hasta}` : 'Horario de alcohol apagado';
@@ -2051,26 +2077,30 @@ async function cargarClientes() {
 function vistaClientes() {
   if (!CL.data) { setTimeout(cargarClientes, 0); return '<div class="empty">Cargando…</div>'; }
   const debe = CL.data.reduce((a, c) => a + Math.max(0, Number(c.saldo)), 0);
-  return `<div class="row between"><h2 style="font-size:20px">Clientes con crédito</h2><button class="btn primary" data-act="cliente-nuevo">Agregar cliente</button></div>
+  return `<div class="row between"><h2 style="font-size:20px">Clientes</h2><button class="btn primary" data-act="cliente-nuevo">Agregar cliente</button></div>
     <div class="card pad" style="display:flex;flex-direction:column;gap:2px;max-width:280px"><span class="label">Te deben en total</span><b class="num" style="font-size:28px;color:${debe > 0 ? 'var(--red)' : 'var(--ink)'}">${mxn(debe)}</b></div>
-    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col">Cliente</th><th scope="col" class="r">Debe</th><th scope="col" class="r">Límite</th><th scope="col"><br></th></tr></thead><tbody>
+    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col">Cliente</th><th scope="col" class="r">Debe</th><th scope="col" class="r">Límite</th><th scope="col" class="r">Precio mayorista</th><th scope="col"><br></th></tr></thead><tbody>
     ${CL.data.map((c) => `<tr style="${c.activo ? '' : 'opacity:.5'}"><th scope="row" style="font-weight:600">${esc(c.nombre)}${c.telefono ? `<br><span class="small muted">${esc(c.telefono)}</span>` : ''}</th>
-      <td class="r" style="${Number(c.saldo) > 0 ? 'color:var(--red);font-weight:800' : ''}">${mxn(c.saldo)}</td><td class="r">${mxn(c.limite)}</td>
-      <td class="r"><div class="row" style="gap:6px;justify-content:flex-end"><button class="btn" data-clmovs="${c.id}">Movimientos</button><button class="btn" data-cledit="${c.id}">Editar</button></div></td></tr>`).join('') || '<tr><td colspan="4"><div class="empty">Sin clientes. Agrega a quien le fías.</div></td></tr>'}
+      <td class="r" style="${Number(c.saldo) > 0 ? 'color:var(--red);font-weight:800' : ''}">${mxn(c.saldo)}</td><td class="r">${mxn(c.limite)}</td><td class="r">${Number(c.descuento_pct) > 0 ? `<b>${pct2(c.descuento_pct)} % menos</b>` : '<span class="muted">No</span>'}</td>
+      <td class="r"><div class="row" style="gap:6px;justify-content:flex-end"><button class="btn" data-clmovs="${c.id}">Movimientos</button><button class="btn" data-cledit="${c.id}">Editar</button></div></td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">Sin clientes. Agrega a quien le fías o le das precio mayorista.</div></td></tr>'}
     </tbody></table></div>
-    <p class="small muted" style="margin:0">En la caja se cobra con “Fiado” y se recibe con “Abono de cliente”. La caja no deja pasar del límite.</p>`;
+    <p class="small muted" style="margin:0">En la caja se cobra con “Fiado” y se recibe con “Abono de cliente”. La caja no deja pasar del límite. Con “Precio mayorista” la cajera le cobra al cliente su descuento en todo y a ustedes les llega un aviso en el Tablero.</p>`;
 }
 function formCliente(c) {
   modal(`<h2>${c ? 'Editar cliente' : 'Nuevo cliente'}</h2>
     <label class="field">Nombre<input id="cl-nombre" maxlength="80" value="${esc(c?.nombre || '')}"></label>
     <label class="field">Teléfono (para mandarle su saldo)<input id="cl-tel" type="tel" maxlength="20" value="${esc(c?.telefono || '')}"></label>
-    <label class="field">Límite de crédito<input id="cl-limite" type="number" min="0" step="10" inputmode="decimal" value="${c ? Number(c.limite) : 300}"></label>
+    <label class="field">Límite de crédito (0 si no se le fía)<input id="cl-limite" type="number" min="0" step="10" inputmode="decimal" value="${c ? Number(c.limite) : 300}"></label>
+    <label class="field">Precio mayorista: % menos en todo (0 = no tiene)<input id="cl-desc" type="number" min="0" max="50" step="0.5" inputmode="decimal" value="${c ? Number(c.descuento_pct || 0) : 0}"></label>
     ${c ? `<label class="row"><input type="checkbox" id="cl-activo" ${c.activo ? 'checked' : ''}> Activo (se le puede fiar)</label>` : ''}
     <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="cl-ok" style="flex-grow:1">Guardar</button></div>`);
   $('#cl-ok').onclick = async () => {
     try {
-      await api('pos_admin_cliente', { p_token: S.sesion.token, p_id: c?.id || null, p_nombre: $('#cl-nombre').value, p_telefono: $('#cl-tel').value.trim() || null,
+      const desc = Number($('#cl-desc').value) || 0;
+      if (desc < 0 || desc > 50) return toast('El precio mayorista va de 0 a 50 % menos.', true);
+      const r = await api('pos_admin_cliente', { p_token: S.sesion.token, p_id: c?.id || null, p_nombre: $('#cl-nombre').value, p_telefono: $('#cl-tel').value.trim() || null,
         p_limite: Number($('#cl-limite').value), p_activo: c ? $('#cl-activo').checked : true });
+      if (desc !== Number(c?.descuento_pct || 0)) await api('pos_admin_cliente_precio', { p_token: S.sesion.token, p_id: r.id || c.id, p_descuento: desc });
       cerrarModal(); toast('Cliente guardado'); CL.data = null; render();
     } catch (e) { showErr(e); }
   };
@@ -2240,7 +2270,9 @@ document.addEventListener('click', async (ev) => {
       const v = m[0];
       store.set('llave', v); S.llave = v; return render();
     }
-    case 'vaciar': S.ticket = []; return render();
+    case 'vaciar': S.ticket = []; S.precioEsp = null; return render();
+    case 'precio-mayorista': return elegirPrecioEsp();
+    case 'quitar-precio-esp': S.precioEsp = null; return render();
     case 'devolver-envase': {
       const env = S.productos.filter((p) => p.es_envase);
       if (!env.length) return toast('No hay envases dados de alta. Márcalos en Administración › Productos.', true);
