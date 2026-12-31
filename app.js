@@ -124,6 +124,7 @@ const S = {
   promos: store.get('promos', []),      // promociones por grupo activas (cubetas)
   ticket: [],                          // [{tipo, producto_id, nombre, precio, cantidad} | {tipo:'descuento', solicitud_id, monto, motivo}]
   precioEsp: null,                     // cliente con precio mayorista elegido en la caja {id, nombre, pct}
+  fiel: null,                          // cliente frecuente del ticket {telefono, nombre, sellos, meta, premio, premios, minimo}
   filtro: '', categoria: '__rapidos',
   online: true,
   tablero: null, admin: null, adminTab: 'usuarios',
@@ -528,6 +529,8 @@ function panelTicket() {
   const lineas = S.ticket.map((l, i) => {
     if (l.tipo === 'descuento') return `<div class="linea"><div><div class="nom">Descuento autorizado</div><div class="sub">${esc(l.motivo)}</div></div><div class="imp">${mxn(-l.monto)}</div>
       <div class="ctl"><span></span><button class="quitar" data-quitar="${i}">${ico('x')}Quitar</button></div></div>`;
+    if (l.tipo === 'premio_fidelidad') return `<div class="linea"><div><div class="nom">${esc(l.nombre)}</div><div class="sub">Premio cliente frecuente · gratis</div></div><div class="imp">${mxn(0)}</div>
+      <div class="ctl"><span></span><button class="quitar" data-quitar="${i}">${ico('x')}Quitar</button></div></div>`;
     const dev = l.tipo === 'devolucion_envase';
     const etq = l.tipo === 'devolucion_envase' && l.ticketDeposito ? `Devolución del depósito del ticket #${l.ticketDeposito} · `
       : { devolucion_envase: 'Devolución de envase · ', deposito_envase: 'Depósito de envase · ', canje_envase: 'Trae envase vacío · ' }[l.tipo] || '';
@@ -539,12 +542,13 @@ function panelTicket() {
   }).join('') + promosTicket().map((x) => `<div class="linea"><div><div class="nom">Promo: ${esc(x.nombre)}${x.k > 1 ? ` ×${x.k}` : ''}</div><div class="sub">Se aplica sola</div></div><div class="imp">${mxn(-x.monto)}</div><div class="ctl"><span></span><span></span></div></div>`).join('');
   const pe = S.precioEsp ? `<div class="linea"><div><div class="nom">Precio mayorista: ${esc(S.precioEsp.nombre)}</div><div class="sub">${pct2(S.precioEsp.pct)} % menos en todo · los dueños reciben aviso</div></div><div class="imp"></div>
       <div class="ctl"><span></span><button class="quitar" data-act="quitar-precio-esp">${ico('x')}Quitar</button></div></div>` : '';
+  const fl = lineaFiel(tot);
   return `<div class="ticket-h"><h2>Ticket</h2>${hay ? `<button class="vaciar" data-act="vaciar">Vaciar</button>` : `<span class="small muted" style="font-weight:700">${esc(S.sesion.usuario.nombre)}</span>`}</div>
-    ${pe}${hay ? `<div class="lineas">${lineas}</div>` : `<div class="ticket-vacio"><div class="marco">${ico('scan')}</div><b style="color:var(--ink);font-size:16px">Listo para vender</b><span class="small">Escanea un código o toca un producto.</span>${S.ultimaVenta ? `<button class="btn" data-act="ticket-ultima" style="margin-top:10px">${ico('recibo')}Ticket de la venta #${S.ultimaVenta.folio}</button>` : ''}</div>`}
+    ${pe}${fl}${hay ? `<div class="lineas">${lineas}</div>` : `<div class="ticket-vacio"><div class="marco">${ico('scan')}</div><b style="color:var(--ink);font-size:16px">Listo para vender</b><span class="small">Escanea un código o toca un producto.</span>${S.ultimaVenta ? `<button class="btn" data-act="ticket-ultima" style="margin-top:10px">${ico('recibo')}Ticket de la venta #${S.ultimaVenta.folio}</button>` : ''}</div>`}
     <div class="ticket-f">
       <div class="pagos"><button data-pagar="tarjeta" ${hay && tot > 0 ? '' : 'disabled'}>Tarjeta</button><button data-pagar="transferencia" ${hay && tot > 0 ? '' : 'disabled'}>Transferencia</button>
         <button data-pagar="mixto" ${hay && tot > 0 ? '' : 'disabled'}>Pago mixto</button><button data-pagar="fiado" ${hay && tot > 0 ? '' : 'disabled'}>Fiado</button></div>
-      <div class="extras"><button data-act="pedir-cancelacion">Cancelar ticket</button><button data-act="devolver-producto">Devolver producto</button><button data-act="pedir-descuento">Pedir descuento</button><button class="pm" data-act="precio-mayorista">Precio mayorista</button></div>
+      <div class="extras"><button data-act="pedir-cancelacion">Cancelar ticket</button><button data-act="devolver-producto">Devolver producto</button><button data-act="pedir-descuento">Pedir descuento</button><button class="pm" data-act="precio-mayorista">Precio mayorista</button>${fielActivo() ? '<button class="pm" data-act="cliente-frecuente">Cliente frecuente</button>' : ''}</div>
     </div>`;
 }
 
@@ -590,11 +594,15 @@ async function pagar(metodo) {
     if (l.tipo === 'devolucion_envase') x.codigo = l.codigo;
   });
   if (S.precioEsp) venta.p_lineas.push({ tipo: 'precio_especial', cliente_id: S.precioEsp.id });
+  if (S.fiel) venta.p_lineas.push({ tipo: 'fidelidad', telefono: S.fiel.telefono, nombre: S.fiel.nombreNuevo || null });
+  const hayPremio = S.ticket.some((l) => l.tipo === 'premio_fidelidad');
+  if (hayPremio && !navigator.onLine) return toast('Sin internet no se puede dar el premio. Quítalo del ticket o espera la señal.', true);
   if (pagos) venta.p_pagos = pagos;
   if (cliente) venta.p_cliente = cliente.id;
   // Para volver a mostrar el ticket después
   const copia = {
     creado_en: venta.p_creado_cliente, metodo, pagos, cliente: cliente && cliente.nombre, precio_esp: S.precioEsp && S.precioEsp.nombre,
+    fiel_tel: S.fiel && S.fiel.telefono,
     lineas: S.ticket.map((l) => (l.tipo === 'descuento' ? { descripcion: 'Descuento: ' + l.motivo, cantidad: 1, importe: -l.monto }
       : { descripcion: l.nombre, cantidad: l.cantidad, importe: importeDe(l), tipo: l.tipo }))
       .concat(promosTicket().map((x) => ({ descripcion: 'Promo: ' + x.nombre, cantidad: x.k, importe: -x.monto }))),
@@ -606,8 +614,10 @@ async function pagar(metodo) {
     const r = await api('pos_registrar_venta', { ...venta, p_token: S.sesion.token });
     toast(`Venta registrada · Ticket #${r.folio} · ${mxn(r.total)}`);
     if (copia.envase && r.envase_codigo) { copia.envase.codigo = r.envase_codigo; if (r.envase_vence) copia.envase.vence = r.envase_vence; }
-    S.ultimaVenta = { ...copia, folio: r.folio, total: r.total };
+    S.ultimaVenta = { ...copia, folio: r.folio, total: r.total, fidelidad: r.fidelidad || null };
+    if (r.fidelidad) avisoSellos(r.fidelidad, hayPremio);
   } catch (e) {
+    if (e instanceof SinRed && hayPremio) return toast('Sin internet no se puede dar el premio. Quítalo del ticket o espera la señal.', true);
     if (e instanceof SinRed && metodo === 'fiado') return toast('Sin internet no se puede fiar. Cobra de otra forma o espera la señal.', true);
     if (e instanceof SinRed && venta.p_lineas.some((l) => l.tipo === 'devolucion_envase')) return toast('Sin internet no se puede devolver un depósito. Espera la señal.', true);
     if (e instanceof SinRed && !venta.p_lineas.some((l) => l.tipo === 'descuento')) {  // con precio mayorista sí se guarda; el aviso llega al enviarse
@@ -616,7 +626,7 @@ async function pagar(metodo) {
       S.ultimaVenta = copia.envase ? { ...copia, folio: 'sin enviar', total: tot } : null;
     } else return showErr(e);
   }
-  S.ticket = []; S.precioEsp = null; S.ultimo = null; S.envNombre = ''; refrescar();
+  S.ticket = []; S.precioEsp = null; S.fiel = null; S.ultimo = null; S.envNombre = ''; refrescar();
   if (copia.envase && S.ultimaVenta) verTicket(S.ultimaVenta);
 }
 
@@ -799,6 +809,9 @@ function textoTicket(v) {
   return [neg, `Ticket #${v.folio} · ${new Date(v.creado_en).toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}`, '',
     ...l, ...(v.precio_esp ? ['', `Precio mayorista: ${v.precio_esp}`] : []), '', `TOTAL ${mxn(v.total)}`, `Pago: ${metodo}${v.cliente ? ' · ' + v.cliente : ''}`, ...pag,
     ...(Number(v.devuelto) > 0 ? [`Devuelto: ${mxn(v.devuelto)}`] : []),
+    ...(v.fidelidad ? ['', `CLIENTE FRECUENTE (cel. terminación ${String(v.fiel_tel || '').slice(-4)})`,
+      v.fidelidad.premio ? `¡Ya tiene ${v.fidelidad.meta} sellos! En su próxima visita elige su premio.` : `Lleva ${v.fidelidad.sellos} de ${v.fidelidad.meta} sellos.`,
+      `1 sello por compra de ${mxn(v.fidelidad.minimo)} o más.`] : []),
     ...(v.envase && v.envase.codigo ? ['', `DEPÓSITO DE ENVASE: ${mxn(v.envase.monto)}`, 'Regresa el envase con este ticket', `antes del ${fechaHoraLarga(v.envase.vence)}`, 'Después ya no se devuelve el depósito.', `Código: ${v.envase.codigo}`] : []),
     '', '¡Gracias por su compra!'].join('\n');
 }
@@ -1754,7 +1767,7 @@ async function cargarAdmin() {
 function vistaAdmin() {
   const A = S.admin;
   if (!A) { cargarAdmin(); return barraSuperior() + `<div class="empty">Cargando…</div>`; }
-  const tabs = [['usuarios', 'Usuarios'], ['faltantes', 'Faltantes'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['reportes', 'Reportes'], ['pedido', 'Pedido sugerido'], ['promos', 'Promociones'], ['clientes', 'Clientes'], ['envases', 'Envases'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
+  const tabs = [['usuarios', 'Usuarios'], ['faltantes', 'Faltantes'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['reportes', 'Reportes'], ['pedido', 'Pedido sugerido'], ['promos', 'Promociones'], ['clientes', 'Clientes'], ['envases', 'Envases'], ['fidelidad', 'Cliente frecuente'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
   let cuerpo = '';
   if (S.adminTab === 'usuarios') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Usuarios</h2><button class="btn primary" data-act="usuario-nuevo">Agregar usuario</button></div>
@@ -1775,6 +1788,8 @@ function vistaAdmin() {
     cuerpo = vistaClientes();
   } else if (S.adminTab === 'envases') {
     cuerpo = vistaEnvases();
+  } else if (S.adminTab === 'fidelidad') {
+    cuerpo = vistaFidelidad();
   } else if (S.adminTab === 'productos') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Productos (${A.productos.length})</h2><div class="row"><button class="btn" data-act="importar">Importar de Excel</button><button class="btn primary" data-act="producto-nuevo">Agregar producto</button></div></div>
       <div class="card" style="overflow-x:auto"><table class="t" style="min-width:880px"><thead><tr><th scope="col" style="width:25%">Producto</th><th scope="col" style="width:12%">Categoría</th><th scope="col" style="width:13%">Código</th><th scope="col" class="r" style="width:10%">Compra</th><th scope="col" class="r" style="width:10%">Venta</th><th scope="col" class="r" style="width:11%">Utilidad</th><th scope="col" class="r" style="width:9%">Existencia</th><th scope="col" style="width:10%"><br></th></tr></thead><tbody>
@@ -2244,6 +2259,128 @@ function vistaEnvases() {
     ${tabla(['Cuándo', 'Quién lo devolvió', 'Depósito', 'Envase', 'Monto'], E.regresados.map((x) => `<tr><th scope="row" style="font-weight:600">${esc(fechaHoraLarga(x.cuando))}<br><span class="small muted">ticket #${x.ticket}</span></th><td>${esc(x.quien || '')}</td><td>ticket #${x.ticket_deposito}${x.nombre ? ' · ' + esc(x.nombre) : ''}<br><span class="small muted">código ${esc(x.codigo)}</span></td><td class="r">${Number(x.cantidad)} × ${esc(x.envase)}</td><td class="r">${mxn(x.monto)}</td></tr>`).join(''), 'Todavía no se devuelve ningún depósito.')}
     <p class="small muted" style="margin:0">El depósito sale en el ticket con un código de barras. La cajera solo lo devuelve escaneando ese código, una vez y dentro de ${Number(E.dias) || 3} días. Cada devolución les llega a ustedes en el Tablero con el nombre de quien la hizo, y cada depósito vencido también. Los envases que regresan suman a la existencia del envase, así el conteo lo cuadra.</p>`;
 }
+// ---------- Cliente frecuente: sellos por celular y premio del día ----------
+// 1 sello por compra desde el mínimo (sin depósitos). Con los sellos completos, el cliente elige 1 de los premios
+// del día. La base revisa todo otra vez al cobrar: sellos, tope del premio y que sea premio de hoy.
+function fielCfg() { const c = S.estado && S.estado.negocio && S.estado.negocio.config; return (c && c.fidelidad) || {}; }
+function fielActivo() { return !!fielCfg().activo; }
+const fin4 = (t) => '···' + String(t || '').slice(-4);
+function baseSello() {  // lo que cuenta para el sello: productos con promos y descuentos (no depósitos ni devoluciones de envase)
+  const prod = S.ticket.reduce((s, l) => s + (l.tipo === 'producto' ? importeDe(l) : l.tipo === 'descuento' ? -l.monto : 0), 0);
+  return Math.round((prod - promosTicket().reduce((a, x) => a + x.monto, 0)) * 100) / 100;
+}
+function lineaFiel() {
+  const f = S.fiel; if (!f) return '';
+  const base = baseSello(); const min = Number(f.minimo) || 100;
+  const tienePremio = S.ticket.some((l) => l.tipo === 'premio_fidelidad');
+  const sub = f.premio && !tienePremio ? `Ya juntó ${f.meta} sellos: le toca premio`
+    : base >= min ? `Lleva ${f.sellos} de ${f.meta} sellos · esta compra suma 1`
+    : `Lleva ${f.sellos} de ${f.meta} sellos · faltan ${mxn(min - base)} para el sello`;
+  return `<div class="linea"><div><div class="nom">Cliente frecuente ${esc(fin4(f.telefono))}${f.nombre ? ' · ' + esc(f.nombre) : ''}</div><div class="sub">${sub}</div></div><div class="imp"></div>
+    <div class="ctl">${f.premio && !tienePremio && (f.premios || []).length ? '<button class="btn primary" data-act="fiel-premio" style="min-height:36px">Elegir premio</button>' : '<span></span>'}<button class="quitar" data-act="quitar-fiel">${ico('x')}Quitar</button></div></div>`;
+}
+function clienteFrecuente() {
+  modal(`<h2>Cliente frecuente</h2><p class="muted" style="margin:0">Pide el celular del cliente. Cada compra de ${mxn(fielCfg().minimo || 100)} o más le da un sello; con ${Number(fielCfg().sellos) || 10} sellos elige un premio del día.</p>
+    <label class="field">Celular (10 números)<input id="fi-tel" type="tel" inputmode="numeric" maxlength="14" autocomplete="off" value="${esc((S.fiel && S.fiel.telefono) || '')}"></label>
+    <label class="field">Nombre (opcional)<input id="fi-nom" maxlength="60" autocomplete="off"></label>
+    <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary big" id="fi-buscar" style="flex-grow:1">Buscar</button></div>`);
+  const go = async () => {
+    const tel = $('#fi-tel').value.replace(/\D/g, '').slice(-10);
+    if (tel.length !== 10) return toast('El celular debe tener 10 números.', true);
+    let r; try { r = await api('pos_fidelidad', { p_token: S.sesion.token, p_telefono: tel }); } catch (e) { return showErr(e); }
+    const nom = $('#fi-nom').value.trim();
+    S.fiel = { ...r, nombreNuevo: nom || null, nombre: r.nombre || nom || null };
+    cerrarModal(); render();
+    if (r.premio && (r.premios || []).length) return elegirPremio();
+    toast(r.nuevo ? 'Cliente nuevo: con esta compra empieza a juntar sellos.' : `Lleva ${r.sellos} de ${r.meta} sellos.`);
+  };
+  $('#fi-buscar').onclick = go; $('#fi-tel').onkeydown = (e) => { if (e.key === 'Enter') go(); }; $('#fi-tel').focus();
+}
+function elegirPremio() {
+  const f = S.fiel; if (!f || !f.premio) return;
+  const L = f.premios || [];
+  if (!L.length) return toast('Hoy no hay premios con existencia. Que lo cobre en otra visita: sus sellos se guardan.', true);
+  modal(`<h2>¡Ya juntó ${f.meta} sellos!</h2><p class="muted" style="margin:0;font-weight:600">Que el cliente elija su premio del día:</p>
+    <div class="stack" style="gap:6px">${L.map((p, i) => `<button class="btn big" data-fp="${i}" style="justify-content:space-between;min-height:58px"><b>${esc(p.nombre)}</b><span class="small" style="font-weight:700">Gratis</span></button>`).join('')}</div>
+    <p class="small muted" style="margin:0">Si prefiere no llevarlo hoy, sus sellos se guardan.</p>
+    <button class="btn" data-act="cerrar">Hoy no</button>`);
+  $('#modal').querySelectorAll('[data-fp]').forEach((b) => (b.onclick = () => {
+    const p = L[+b.dataset.fp]; cerrarModal();
+    S.ticket = S.ticket.filter((l) => l.tipo !== 'premio_fidelidad');
+    S.ticket.push({ tipo: 'premio_fidelidad', producto_id: p.id, nombre: p.nombre, precio: 0, cantidad: 1 });
+    S.flash = S.ticket.length - 1; render(); S.flash = null;
+  }));
+}
+function avisoSellos(f, conPremio) {
+  if (conPremio) return toast(`Premio entregado. Ahora lleva ${f.sellos} de ${f.meta} sellos.`);
+  if (f.premio) return toast(`¡Ya juntó ${f.meta} sellos! En su próxima compra elige su premio.`);
+  toast(f.sello ? `Sello puesto: lleva ${f.sellos} de ${f.meta}.` : `Sin sello: la compra no llegó a ${mxn(f.minimo)}. Lleva ${f.sellos} de ${f.meta}.`);
+}
+
+const FI = { data: null, cargando: false };
+const FI_DIAS = [[1, 'Lunes'], [2, 'Martes'], [3, 'Miércoles'], [4, 'Jueves'], [5, 'Viernes'], [6, 'Sábado'], [7, 'Domingo']];
+async function cargarFidelidad() {
+  if (FI.cargando) return; FI.cargando = true;
+  try { FI.data = await api('pos_fidelidad_admin', { p_token: S.sesion.token }); } catch (e) { FI.data = { error: e.message }; }
+  FI.cargando = false; if (S.vista === 'admin' && S.adminTab === 'fidelidad') render();
+}
+function vistaFidelidad() {
+  const F = FI.data;
+  if (!F) { setTimeout(cargarFidelidad, 0); return '<div class="empty">Cargando…</div>'; }
+  if (F.error) return `<div class="alert urgente"><b>No se pudo cargar</b><span>${esc(F.error)}</span></div>`;
+  const c = F.config; const R = F.resumen || {};
+  const alta = new Set((c.dias_alta || []).map(Number));
+  const dia = (d) => new Date(d + 'T12:00:00').toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'short' });
+  const fuente = { ventas: 'según las ventas de las últimas 4 semanas', lista: 'de la lista que eligieron', todas: 'de todas las que pueden ser premio' };
+  const tarjeta = (t, v, s) => `<div class="card pad" style="display:flex;flex-direction:column;gap:2px"><span class="label">${t}</span><b class="num" style="font-size:24px">${v}</b>${s ? `<span class="small muted" style="font-weight:700">${s}</span>` : ''}</div>`;
+  const pct = Number(R.utilidad_con_sello_30) > 0 ? Math.round((Number(R.costo_premios_30) / Number(R.utilidad_con_sello_30)) * 100) : 0;
+  const lp = new Set(c.lista_poca || []), la = new Set(c.lista_alta || []);
+  const filasEleg = (F.elegibles || []).map((e) => `<tr><th scope="row" style="font-weight:500">${esc(e.nombre)}</th><td class="r">${mxn(e.costo)}</td><td class="r">${Number(e.existencia)}</td><td class="r">${Number(e.vendidas)}</td>
+    <td class="r"><input type="checkbox" class="fi-lp" value="${e.id}" ${lp.has(e.id) ? 'checked' : ''} aria-label="Poca venta: ${esc(e.nombre)}"></td><td class="r"><input type="checkbox" class="fi-la" value="${e.id}" ${la.has(e.id) ? 'checked' : ''} aria-label="Más vendidos: ${esc(e.nombre)}"></td></tr>`).join('');
+  return `<div class="row between"><h2 style="font-size:20px">Cliente frecuente</h2><button class="btn" data-act="fiel-actualizar">Actualizar</button></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">
+      ${tarjeta('Clientes', R.clientes || 0)}${tarjeta('Sellos (30 días)', R.sellos_30 || 0, `de ${mxn(R.venta_con_sello_30)} vendidos`)}
+      ${tarjeta('Premios (30 días)', R.premios_30 || 0, `costaron ${mxn(R.costo_premios_30)}`)}${tarjeta('Utilidad de esas compras', mxn(R.utilidad_con_sello_30), pct ? `los premios se llevan el ${pct} %` : '')}</div>
+    <div class="card pad stack" style="max-width:640px">
+      <label class="row" style="gap:10px;font-weight:800"><input type="checkbox" id="fi-activo" ${c.activo ? 'checked' : ''}> Programa prendido (la caja muestra “Cliente frecuente”)</label>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px">
+        <label class="field">Sellos para el premio<input id="fi-sellos" type="number" min="3" max="50" value="${Number(c.sellos)}"></label>
+        <label class="field">Compra mínima para un sello<input id="fi-minimo" type="number" min="20" step="10" value="${Number(c.minimo)}"></label>
+        <label class="field">El premio cuesta máximo ($)<input id="fi-tope" type="number" min="1" step="1" value="${Number(c.tope_costo)}"></label>
+        <label class="field">Y máximo este % de la utilidad<input id="fi-pct" type="number" min="1" max="50" value="${Number(c.tope_pct)}"></label>
+        <label class="field">Los sellos vencen a los (días)<input id="fi-vence" type="number" min="7" max="365" value="${Number(c.vigencia_dias)}"></label></div>
+      <span class="label">Días con premios de los más vendidos (los demás, de poca venta)</span>
+      <div class="row" style="flex-wrap:wrap;gap:12px">${FI_DIAS.map(([n, l]) => `<label class="row" style="gap:6px;font-weight:700"><input type="checkbox" class="fi-dia" value="${n}" ${alta.has(n) ? 'checked' : ''}> ${l}</label>`).join('')}</div>
+      <button class="btn primary" data-act="fiel-guardar">Guardar</button>
+      <p class="small muted" style="margin:0">El premio nunca cuesta más de lo que pongas arriba ni más de ese % de la utilidad que dejaron las compras con sello. Solo entran cervezas sin envase retornable, con costo capturado y con ${Number(c.min_existencia) || 6} piezas o más.</p></div>
+    <span class="label">Premios de esta semana</span>
+    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col" style="width:22%">Día</th><th scope="col" style="width:18%">Tipo</th><th scope="col">Premios para elegir</th></tr></thead><tbody>
+      ${(F.semana || []).map((x) => `<tr><th scope="row" style="font-weight:600">${esc(dia(x.dia))}</th><td>${x.tipo_dia === 'mas_vendidos' ? 'Más vendidos' : 'Poca venta'}</td><td>${(x.opciones || []).map((o) => esc(o.nombre)).join(' · ') || '<span class="muted">Sin premios con existencia</span>'}<br><span class="small muted">${fuente[x.fuente] || ''}</span></td></tr>`).join('')}
+    </tbody></table></div>
+    <p class="small muted" style="margin:0">${Number(F.dias_con_venta) >= 14 ? 'Lumeza ya elige los premios con las ventas: la mitad que menos se vende va en los días de poca venta y la otra mitad en los de más vendidos.' : `Lumeza elige sola los premios cuando junte 14 días con ventas (lleva ${Number(F.dias_con_venta) || 0}). Mientras, usa la lista de abajo; si la dejan vacía, rota entre todas.`}</p>
+    <span class="label">Lista para mientras no hay ventas</span>
+    <div class="card" style="overflow-x:auto"><table class="t" style="min-width:560px"><thead><tr><th scope="col" style="width:40%">Producto</th><th scope="col" class="r">Costo</th><th scope="col" class="r">Hay</th><th scope="col" class="r">Vendidas 4 sem.</th><th scope="col" class="r">Poca venta</th><th scope="col" class="r">Más vendidos</th></tr></thead><tbody>
+      ${filasEleg || '<tr><td colspan="6"><div class="empty">Ningún producto cumple para ser premio.</div></td></tr>'}</tbody></table></div>
+    <span class="label">Últimos premios</span>
+    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col">Cuándo</th><th scope="col">Cliente</th><th scope="col">Premio</th><th scope="col" class="r">Costo</th><th scope="col" class="r">Utilidad de sus compras</th></tr></thead><tbody>
+      ${(F.canjes || []).map((k) => `<tr><th scope="row" style="font-weight:600">${esc(fechaHoraLarga(k.creado_en))}<br><span class="small muted">ticket #${k.ticket} · ${esc(k.cajera || '')}</span></th><td>${esc(k.telefono)}${k.nombre ? '<br><span class="small muted">' + esc(k.nombre) + '</span>' : ''}</td><td>${esc(k.producto)}</td><td class="r">${mxn(k.costo)}</td><td class="r">${mxn(k.utilidad_sellos)}</td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">Todavía no se da ningún premio.</div></td></tr>'}</tbody></table></div>
+    <span class="label">Clientes</span>
+    <div class="card" style="overflow-x:auto"><table class="t"><thead><tr><th scope="col">Celular</th><th scope="col">Nombre</th><th scope="col" class="r">Sellos</th><th scope="col" class="r">Premios</th><th scope="col" class="r">Última compra</th></tr></thead><tbody>
+      ${(F.clientes || []).map((x) => `<tr><th scope="row" style="font-weight:600">${esc(x.telefono)}</th><td>${esc(x.nombre || '')}</td><td class="r">${Number(x.sellos)}</td><td class="r">${Number(x.premios)}</td><td class="r">${x.ultimo ? esc(fechaHoraLarga(x.ultimo)) : ''}</td></tr>`).join('') || '<tr><td colspan="5"><div class="empty">Todavía no hay clientes frecuentes.</div></td></tr>'}</tbody></table></div>
+    <p class="small muted" style="margin:0">Cada premio les llega en el Tablero con quién lo dio y a qué celular. Revisen aquí si un mismo celular junta sellos muy seguido.</p>`;
+}
+async function guardarFidelidad() {
+  const num = (id) => Number($(id).value);
+  const marcados = (cls) => [...document.querySelectorAll(cls)].filter((x) => x.checked).map((x) => x.value);
+  const cfg = { activo: $('#fi-activo').checked, sellos: num('#fi-sellos'), minimo: num('#fi-minimo'), tope_costo: num('#fi-tope'), tope_pct: num('#fi-pct'),
+    vigencia_dias: num('#fi-vence'), dias_alta: marcados('.fi-dia').map(Number), lista_poca: marcados('.fi-lp'), lista_alta: marcados('.fi-la') };
+  try {
+    const f = await api('pos_fidelidad_guardar', { p_token: S.sesion.token, p_config: cfg });
+    if (S.estado && S.estado.negocio && S.estado.negocio.config) S.estado.negocio.config.fidelidad = f;
+    toast('Guardado'); FI.data = null; render();
+  } catch (e) { showErr(e); }
+}
+
 function vistaClientes() {
   if (!CL.data) { setTimeout(cargarClientes, 0); return '<div class="empty">Cargando…</div>'; }
   const debe = CL.data.reduce((a, c) => a + Math.max(0, Number(c.saldo)), 0);
@@ -2441,7 +2578,12 @@ document.addEventListener('click', async (ev) => {
       const v = m[0];
       store.set('llave', v); S.llave = v; return render();
     }
-    case 'vaciar': S.ticket = []; S.precioEsp = null; S.envNombre = ''; return render();
+    case 'vaciar': S.ticket = []; S.precioEsp = null; S.fiel = null; S.envNombre = ''; return render();
+    case 'cliente-frecuente': return clienteFrecuente();
+    case 'quitar-fiel': S.ticket = S.ticket.filter((l) => l.tipo !== 'premio_fidelidad'); S.fiel = null; return render();
+    case 'fiel-premio': return elegirPremio();
+    case 'fiel-guardar': return guardarFidelidad();
+    case 'fiel-actualizar': FI.data = null; return render();
     case 'precio-mayorista': return elegirPrecioEsp();
     case 'quitar-precio-esp': S.precioEsp = null; return render();
     case 'devolver-envase': return devolverEnvase();
