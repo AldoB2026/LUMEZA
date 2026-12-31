@@ -347,7 +347,17 @@ function render() {
   else html = vistaCaja();
   const nav = S.vista === 'cambio' ? '' : navMovil();
   document.body.classList.toggle('con-nav', !!nav);
+  // Lo que se lleva capturado en un conteo de dinero (abrir o entregar turno) no se borra cuando la pantalla se actualiza sola
+  const guardado = {};
+  document.querySelectorAll('#app [id^="c-"] [data-den]').forEach((i) => { const id = i.closest('[id^="c-"]').id; (guardado[id] = guardado[id] || {})[i.dataset.den] = i.value; });
+  const ae = document.activeElement; const foco = ae && ae.matches && ae.matches('#app [data-den]') ? { id: ae.closest('[id^="c-"]').id, den: ae.dataset.den } : null;
   app.innerHTML = html + nav;
+  for (const [id, vals] of Object.entries(guardado)) {
+    const box = document.getElementById(id); if (!box) continue;
+    box.querySelectorAll('[data-den]').forEach((i) => { if (vals[i.dataset.den] != null) i.value = vals[i.dataset.den]; });
+    const t = $('#tot-' + id); if (t) t.textContent = mxn(leerConteo(id).total);
+  }
+  if (foco) { const i = document.querySelector(`#${foco.id} [data-den="${foco.den}"]`); if (i) i.focus({ preventScroll: true }); }
   const s = $('#buscar'); if (s && !$('#modal').innerHTML && window.innerWidth > 900) s.focus({ preventScroll: true });
 }
 
