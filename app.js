@@ -529,7 +529,8 @@ function panelTicket() {
     if (l.tipo === 'descuento') return `<div class="linea"><div><div class="nom">Descuento autorizado</div><div class="sub">${esc(l.motivo)}</div></div><div class="imp">${mxn(-l.monto)}</div>
       <div class="ctl"><span></span><button class="quitar" data-quitar="${i}">${ico('x')}Quitar</button></div></div>`;
     const dev = l.tipo === 'devolucion_envase';
-    const etq = { devolucion_envase: 'Devolución de envase · ', deposito_envase: 'Depósito de envase · ', canje_envase: 'Trae envase vacío · ' }[l.tipo] || '';
+    const etq = l.tipo === 'devolucion_envase' && l.ticketDeposito ? `Devolución del depósito del ticket #${l.ticketDeposito} · `
+      : { devolucion_envase: 'Devolución de envase · ', deposito_envase: 'Depósito de envase · ', canje_envase: 'Trae envase vacío · ' }[l.tipo] || '';
     const pu = precioDe(l);
     return `<div class="linea ${S.flash === i ? 'flash' : ''}"><div><div class="nom">${esc(l.nombre)}</div><div class="sub ${dev ? 'dev' : ''}">${etq}${mxn(pu)} c/u${l.tipo === 'producto' && S.precioEsp ? ' · precio mayorista' : l.tipo === 'producto' && pu < Number(l.precio) ? ' · precio por cantidad' : ''}</div></div>
       <div class="imp">${mxn(importeDe(l))}</div>
@@ -580,6 +581,14 @@ async function pagar(metodo) {
     p_client_uuid: uuid(), p_metodo: metodo, p_creado_cliente: new Date().toISOString(),
     p_lineas: S.ticket.map((l) => (l.tipo === 'descuento' ? { tipo: 'descuento', solicitud_id: l.solicitud_id } : { tipo: l.tipo, producto_id: l.producto_id, cantidad: l.cantidad })),
   };
+  // Depósito de envase: un código por ticket (se hace aquí para que salga aunque no haya internet)
+  const hayDep = S.ticket.some((l) => l.tipo === 'deposito_envase');
+  const envCod = hayDep ? codigoDeposito() : null;
+  venta.p_lineas.forEach((x, i) => {
+    const l = S.ticket[i]; if (!l) return;
+    if (l.tipo === 'deposito_envase') { x.codigo = envCod; if (S.envNombre) x.nombre = S.envNombre; }
+    if (l.tipo === 'devolucion_envase') x.codigo = l.codigo;
+  });
   if (S.precioEsp) venta.p_lineas.push({ tipo: 'precio_especial', cliente_id: S.precioEsp.id });
   if (pagos) venta.p_pagos = pagos;
   if (cliente) venta.p_cliente = cliente.id;
@@ -589,18 +598,26 @@ async function pagar(metodo) {
     lineas: S.ticket.map((l) => (l.tipo === 'descuento' ? { descripcion: 'Descuento: ' + l.motivo, cantidad: 1, importe: -l.monto }
       : { descripcion: l.nombre, cantidad: l.cantidad, importe: importeDe(l), tipo: l.tipo }))
       .concat(promosTicket().map((x) => ({ descripcion: 'Promo: ' + x.nombre, cantidad: x.k, importe: -x.monto }))),
+    envase: hayDep ? { codigo: envCod, vence: new Date(Date.now() + diasEnvase() * 86400000).toISOString(),
+      monto: S.ticket.filter((l) => l.tipo === 'deposito_envase').reduce((a, l) => a + importeDe(l), 0) } : null,
   };
+  if (S.ticket.some((l) => l.tipo === 'devolucion_envase') && !navigator.onLine) return toast('Sin internet no se puede devolver un depósito. Espera la señal.', true);
   try {
     const r = await api('pos_registrar_venta', { ...venta, p_token: S.sesion.token });
     toast(`Venta registrada · Ticket #${r.folio} · ${mxn(r.total)}`);
+    if (copia.envase && r.envase_codigo) { copia.envase.codigo = r.envase_codigo; if (r.envase_vence) copia.envase.vence = r.envase_vence; }
     S.ultimaVenta = { ...copia, folio: r.folio, total: r.total };
   } catch (e) {
     if (e instanceof SinRed && metodo === 'fiado') return toast('Sin internet no se puede fiar. Cobra de otra forma o espera la señal.', true);
+    if (e instanceof SinRed && venta.p_lineas.some((l) => l.tipo === 'devolucion_envase')) return toast('Sin internet no se puede devolver un depósito. Espera la señal.', true);
     if (e instanceof SinRed && !venta.p_lineas.some((l) => l.tipo === 'descuento')) {  // con precio mayorista sí se guarda; el aviso llega al enviarse
-      cola.agregar(venta); toast('Sin internet: la venta se guardó y se enviará sola.'); S.ultimaVenta = null;
+      cola.agregar(venta); toast('Sin internet: la venta se guardó y se enviará sola.');
+      // Con depósito el cliente se lleva su ticket con el código aunque la venta se envíe después
+      S.ultimaVenta = copia.envase ? { ...copia, folio: 'sin enviar', total: tot } : null;
     } else return showErr(e);
   }
-  S.ticket = []; S.precioEsp = null; S.ultimo = null; refrescar();
+  S.ticket = []; S.precioEsp = null; S.ultimo = null; S.envNombre = ''; refrescar();
+  if (copia.envase && S.ultimaVenta) verTicket(S.ultimaVenta);
 }
 
 // Pago mixto: parte en efectivo, parte con tarjeta o transferencia
@@ -658,14 +675,118 @@ async function elegirPrecioEsp() {
 }
 
 // Al agregar una retornable: ¿trae el envase vacío o se cobra el depósito?
+function diasEnvase() { const c = S.estado && S.estado.negocio && S.estado.negocio.config; return Number(c && c.envases && c.envases.dias) || 3; }
 function preguntarEnvase(p) {
   const e = S.productos.find((x) => x.id === p.envase_id); if (!e) return;
+  // El envase puede tener su cartón (ej. cartón de 12 Megas con todo y botellas)
+  const car = e.envase_id ? S.productos.find((x) => x.id === e.envase_id && x.es_envase) : null;
   modal(`<h2>${esc(p.nombre)}</h2><p class="muted" style="margin:0;font-weight:600">Es retornable. ¿El cliente trae el envase vacío?</p>
     <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
-      <button class="btn big" id="env-si">Sí, trae envase</button><button class="btn big" id="env-no">No, cobrar depósito ${mxn(e.precio)}</button></div>
+      <button class="btn big" id="env-si">Sí, trae envase</button><button class="btn big" id="env-no">No, cobrar depósito ${mxn(e.precio)}</button>
+      ${car ? `<button class="btn big" id="env-csi">Sí, trae ${esc(car.nombre)}</button><button class="btn big" id="env-cno">No, cobrar ${esc(car.nombre)} ${mxn(car.precio)}</button>` : ''}</div>
+    <label class="field">Nombre del cliente (opcional, para el depósito)<input id="env-nom" maxlength="60" autocomplete="off" value="${esc(S.envNombre || '')}"></label>
+    <p class="small muted" style="margin:0;font-weight:600">Si se cobra depósito, el ticket sale con un código de barras. Tiene ${diasEnvase()} días para regresar el envase con ese ticket; después ya no se le devuelve.</p>
     <button class="btn" data-act="cerrar">Ninguno</button>`);
+  const dep = (id) => { S.envNombre = $('#env-nom').value.trim(); cerrarModal(); agregar(id, 'deposito_envase'); };
   $('#env-si').onclick = () => { cerrarModal(); agregar(e.id, 'canje_envase'); };
-  $('#env-no').onclick = () => { cerrarModal(); agregar(e.id, 'deposito_envase'); };
+  $('#env-no').onclick = () => dep(e.id);
+  if (car) { $('#env-csi').onclick = () => { cerrarModal(); agregar(car.id, 'canje_envase'); }; $('#env-cno').onclick = () => dep(car.id); }
+}
+
+// ---------- Depósito de envase: código único en el ticket, se devuelve solo escaneándolo ----------
+function codigoDeposito() {
+  const n = new Uint32Array(2); crypto.getRandomValues(n);
+  return 'DEP' + String((n[0] % 100000) * 100000 + (n[1] % 100000)).padStart(10, '0');
+}
+const esCodigoDeposito = (x) => /^DEP\s*\d{10}$/i.test(String(x || '').trim());
+const fechaHoraLarga = (t) => new Date(t).toLocaleString('es-MX', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+// Code 128: "DEP" en el juego B y los 10 dígitos en el juego C (más corto, se lee bien en papel de 58 mm y en pantalla)
+const C128 = ['212222','222122','222221','121223','121322','131222','122213','122312','132212','221213','221312','231212','112232','122132','122231','113222','123122','123221','223211','221132','221231','213212','223112','312131','311222','321122','321221','312212','322112','322211','212123','212321','232121','111323','131123','131321','112313','132113','132311','211313','231113','231311','112133','112331','132131','113123','113321','133121','313121','211331','231131','213113','213311','213131','311123','311321','331121','312113','312311','332111','314111','221411','431111','111224','111422','121124','121421','141122','141221','112214','112412','122114','122411','142112','142211','241211','221114','413111','241112','134111','111242','121142','121241','114212','124112','124211','411212','421112','421211','212141','214121','412121','111143','111341','131141','114113','114311','411113','411311','113141','114131','311141','411131','211412','211214','211232','2331112'];
+function code128(txt) {
+  const m = /^([A-Z]+)(\d+)$/.exec(txt); if (!m || m[2].length % 2) return null;
+  const v = [104, ...[...m[1]].map((ch) => ch.charCodeAt(0) - 32), 99];
+  for (let i = 0; i < m[2].length; i += 2) v.push(Number(m[2].slice(i, i + 2)));
+  let suma = v[0]; for (let i = 1; i < v.length; i++) suma += v[i] * i;
+  v.push(suma % 103, 106);
+  return v.map((x) => C128[x]).join('');
+}
+// Barras como lista de [x, ancho] en módulos, con 10 módulos de margen a cada lado
+function barras(cod) {
+  const pat = code128(cod); if (!pat) return null;
+  const out = []; let x = 10;
+  [...pat].forEach((w, i) => { const n = Number(w); if (i % 2 === 0) out.push([x, n]); x += n; });
+  return { barras: out, ancho: x + 10 };
+}
+function barrasSVG(cod, alto = 56) {
+  const b = barras(cod); if (!b) return '';
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${b.ancho} ${alto}" preserveAspectRatio="none" shape-rendering="crispEdges" style="display:block;width:100%;max-width:${b.ancho * 3}px;height:${alto}px;background:#fff;margin:0 auto">${b.barras.map(([x, w]) => `<rect x="${x}" y="0" width="${w}" height="${alto}" fill="#000"/>`).join('')}</svg>`;
+}
+// Imagen del ticket (texto + código de barras) para mandarla por WhatsApp y que el cliente la enseñe en su celular
+function imagenTicket(t, cod) {
+  const lineas = []; t.split('\n').forEach((l) => { let r = l; while (r.length > 40) { lineas.push(r.slice(0, 40)); r = r.slice(40); } lineas.push(r); });
+  const b = cod ? barras(cod) : null; const k = b ? Math.max(2, Math.floor(456 / b.ancho)) : 0;
+  const W = Math.max(480, b ? b.ancho * k + 24 : 0); const lh = 24; const altoB = 130;
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = 24 + lineas.length * lh + (b ? altoB + 56 : 0) + 16;
+  const x = cv.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, cv.width, cv.height); x.fillStyle = '#000';
+  x.font = '600 17px ui-monospace, Menlo, Consolas, monospace';
+  lineas.forEach((l, i) => x.fillText(l, 12, 30 + i * lh));
+  if (b) {
+    const y0 = 24 + lineas.length * lh + 16; const x0 = Math.floor((W - b.ancho * k) / 2);
+    b.barras.forEach(([bx, w]) => x.fillRect(x0 + bx * k, y0, w * k, altoB));
+    x.font = '700 20px ui-monospace, Menlo, Consolas, monospace'; x.textAlign = 'center'; x.fillText(cod, W / 2, y0 + altoB + 30);
+  }
+  return new Promise((res) => cv.toBlob(res, 'image/png'));
+}
+async function compartirTicket(t, cod, folio) {
+  try {
+    const blob = await imagenTicket(t, cod);
+    const f = new File([blob], `ticket-${folio || 'deposito'}.png`, { type: 'image/png' });
+    if (blob && navigator.canShare && navigator.canShare({ files: [f] })) { await navigator.share({ files: [f], text: t }); return; }
+  } catch (e) { if (e && e.name === 'AbortError') return; }
+  // Si el teléfono no deja mandar imagen, se manda el texto con el código (la cajera lo puede escribir)
+  window.open('https://wa.me/?text=' + encodeURIComponent(t), '_blank', 'noopener');
+}
+// Devolver el depósito: solo con el código del ticket (escaneado o escrito), una vez y dentro del plazo
+async function devolverEnvase(codigo) {
+  if (!codigo) {
+    modal(`<h2>Devolver depósito de envase</h2><p class="muted" style="margin:0">Escanea el código de barras del ticket del depósito, en papel o en el celular del cliente. Sin el ticket no se devuelve. Quédate con el ticket de papel.</p>
+      <button class="btn dark big block" id="de-cam" style="gap:10px">${ico('scan')} Escanear el ticket</button>
+      <label class="field">O escribe el código<input id="de-cod" autocomplete="off" autocapitalize="characters" placeholder="DEP0000000000"></label>
+      <div class="row"><button class="btn" data-act="cerrar">Cancelar</button><button class="btn primary" id="de-buscar" style="flex-grow:1">Buscar</button></div>`);
+    $('#de-cam').onclick = async () => { cerrarModal(); const c = await escanear('Escanea el código del ticket del depósito'); if (c) devolverEnvase(c); };
+    $('#de-buscar').onclick = () => { const c = $('#de-cod').value.trim(); if (!c) return toast('Escribe el código del ticket.', true); devolverEnvase(c); };
+    $('#de-cod').onkeydown = (e) => { if (e.key === 'Enter') $('#de-buscar').click(); };
+    return;
+  }
+  let r;
+  try { r = await api('pos_envases', { p_token: S.sesion.token, p_codigo: String(codigo).trim() }); } catch (e) { return showErr(e); }
+  const D = r.depositos || [];
+  const filas = D.map((d, i) => {
+    const yaEn = S.ticket.filter((l) => l.tipo === 'devolucion_envase' && l.codigo === r.codigo && l.producto_id === d.producto_id).reduce((a, l) => a + l.cantidad, 0);
+    const quedan = Number(d.pendientes) - yaEn;
+    const vencido = d.estado === 'vencido' || (d.estado === 'pendiente' && new Date(d.vence_en) < new Date());
+    const que = `${Number(d.cantidad)} × ${esc(d.envase)} · ${mxn(d.deposito)} c/u`;
+    let der;
+    if (d.estado === 'regresado') der = `<span class="small muted" style="font-weight:700">Ya se devolvió el ${esc(fechaHoraLarga(d.regresado_en))}</span>`;
+    else if (d.estado === 'cancelado') der = '<span class="small muted" style="font-weight:700">Ese ticket se canceló</span>';
+    else if (vencido) der = `<span class="small" style="color:var(--red);font-weight:800">Venció el ${esc(fechaHoraLarga(d.vence_en))}. Ya no se devuelve.</span>`;
+    else if (quedan <= 0) der = '<span class="small muted" style="font-weight:700">Ya está en el ticket</span>';
+    else der = `<button class="btn primary" data-dep="${i}">Devolver ${mxn(quedan * Number(d.deposito))}</button>`;
+    return `<div class="card pad row between" style="gap:10px;box-shadow:none;background:var(--soft)"><div><b>${que}</b>${Number(d.regresados) > 0 && d.estado === 'pendiente' ? `<br><span class="small muted">Ya regresó ${Number(d.regresados)}</span>` : ''}${d.estado === 'pendiente' && !vencido ? `<br><span class="small muted">Vence el ${esc(fechaHoraLarga(d.vence_en))}</span>` : ''}</div>${der}</div>`;
+  }).join('');
+  const d0 = D[0] || {};
+  modal(`<h2>Depósito del ticket #${d0.ticket}</h2><p class="muted" style="margin:0">Código ${esc(r.codigo)}${d0.nombre ? ' · ' + esc(d0.nombre) : ''} · cobrado el ${esc(fechaHoraLarga(d0.creado_en))}</p>
+    <div class="stack" style="gap:6px">${filas}</div>
+    <p class="small muted" style="margin:0;font-weight:600">Recibe los envases vacíos, cobra el ticket en efectivo (te pide entregar el dinero) y quédate con el ticket de papel. A los dueños les llega un aviso con tu nombre.</p>
+    <button class="btn" data-act="cerrar">Cerrar</button>`);
+  $('#modal').querySelectorAll('[data-dep]').forEach((b) => (b.onclick = () => {
+    const d = D[+b.dataset.dep];
+    const yaEn = S.ticket.filter((l) => l.tipo === 'devolucion_envase' && l.codigo === r.codigo && l.producto_id === d.producto_id).reduce((a, l) => a + l.cantidad, 0);
+    const n = Number(d.pendientes) - yaEn; if (n <= 0) return;
+    cerrarModal();
+    S.ticket.push({ tipo: 'devolucion_envase', producto_id: d.producto_id, nombre: d.envase, precio: Number(d.deposito), cantidad: n, max: n + 0, codigo: r.codigo, ticketDeposito: d.ticket });
+    S.flash = S.ticket.length - 1; render(); S.flash = null;
+  }));
 }
 
 // Ticket para el cliente: por WhatsApp o impreso
@@ -677,16 +798,32 @@ function textoTicket(v) {
   const pag = v.metodo === 'mixto' && v.pagos ? Object.entries(v.pagos).filter(([, m]) => Number(m) > 0).map(([k, m]) => `  ${k}: ${mxn(m)}`) : [];
   return [neg, `Ticket #${v.folio} · ${new Date(v.creado_en).toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}`, '',
     ...l, ...(v.precio_esp ? ['', `Precio mayorista: ${v.precio_esp}`] : []), '', `TOTAL ${mxn(v.total)}`, `Pago: ${metodo}${v.cliente ? ' · ' + v.cliente : ''}`, ...pag,
-    ...(Number(v.devuelto) > 0 ? [`Devuelto: ${mxn(v.devuelto)}`] : []), '', '¡Gracias por su compra!'].join('\n');
+    ...(Number(v.devuelto) > 0 ? [`Devuelto: ${mxn(v.devuelto)}`] : []),
+    ...(v.envase && v.envase.codigo ? ['', `DEPÓSITO DE ENVASE: ${mxn(v.envase.monto)}`, 'Regresa el envase con este ticket', `antes del ${fechaHoraLarga(v.envase.vence)}`, 'Después ya no se devuelve el depósito.', `Código: ${v.envase.codigo}`] : []),
+    '', '¡Gracias por su compra!'].join('\n');
 }
-function verTicket(v) {
-  const t = textoTicket(v);
+// Si el ticket lleva depósito y no trae el código (reimpresión), se pide a la base
+async function conCodigoEnvase(v) {
+  if (v.envase || !v.folio || !Number(v.folio)) return v;
+  const dep = (v.lineas || []).filter((x) => x.tipo === 'deposito_envase' || String(x.descripcion || '').startsWith('Depósito:'));
+  if (!dep.length) return v;
+  try {
+    const r = await api('pos_envases', { p_token: S.sesion.token, p_folio: Number(v.folio) });
+    if (r && r.codigo) return { ...v, envase: { codigo: r.codigo, vence: r.vence_en, monto: dep.reduce((a, x) => a + Number(x.importe), 0) } };
+  } catch (e) { /* sin código: se muestra el ticket normal */ }
+  return v;
+}
+async function verTicket(v0) {
+  const v = await conCodigoEnvase(v0);
+  const t = textoTicket(v); const cod = v.envase && v.envase.codigo;
   modal(`<h2>Ticket #${v.folio}</h2><pre style="white-space:pre-wrap;font:600 14px/1.5 ui-monospace,Menlo,monospace;background:var(--soft);border-radius:14px;padding:14px;margin:0;max-height:50vh;overflow:auto">${esc(t)}</pre>
-    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"><a class="btn" href="https://wa.me/?text=${encodeURIComponent(t)}" target="_blank" rel="noopener">Enviar por WhatsApp</a><button class="btn" id="tk-imp">Imprimir</button></div>
+    ${cod ? `<div style="background:#fff;border-radius:12px;padding:10px">${barrasSVG(cod)}<div style="text-align:center;font:700 14px ui-monospace,Menlo,monospace;margin-top:4px">${esc(cod)}</div></div>` : ''}
+    <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">${cod ? '<button class="btn" id="tk-wa">Enviar por WhatsApp</button>' : `<a class="btn" href="https://wa.me/?text=${encodeURIComponent(t)}" target="_blank" rel="noopener">Enviar por WhatsApp</a>`}<button class="btn" id="tk-imp">Imprimir</button></div>
     <button class="btn" data-act="cerrar">Cerrar</button>`);
+  if (cod) $('#tk-wa').onclick = () => compartirTicket(t, cod, v.folio);
   $('#tk-imp').onclick = () => {
     const w = window.open('', '_blank', 'width=380,height=600'); if (!w) return toast('Permite ventanas emergentes para imprimir.', true);
-    w.document.write(`<html><head><title>Ticket ${v.folio}</title><style>@page{size:58mm auto;margin:3mm}body{font:12px/1.4 monospace;margin:0;white-space:pre-wrap}</style></head><body>${esc(t)}</body></html>`);
+    w.document.write(`<html><head><title>Ticket ${v.folio}</title><style>@page{size:58mm auto;margin:3mm}body{font:12px/1.4 monospace;margin:0;white-space:pre-wrap}.cb{margin:8px 0 0;text-align:center;white-space:normal}</style></head><body>${esc(t)}${cod ? `<div class="cb">${barrasSVG(cod, 60)}<div>${esc(cod)}</div></div>` : ''}</body></html>`);
     w.document.close(); w.focus(); setTimeout(() => { w.print(); }, 250);
   };
 }
@@ -1617,7 +1754,7 @@ async function cargarAdmin() {
 function vistaAdmin() {
   const A = S.admin;
   if (!A) { cargarAdmin(); return barraSuperior() + `<div class="empty">Cargando…</div>`; }
-  const tabs = [['usuarios', 'Usuarios'], ['faltantes', 'Faltantes'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['reportes', 'Reportes'], ['pedido', 'Pedido sugerido'], ['promos', 'Promociones'], ['clientes', 'Clientes'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
+  const tabs = [['usuarios', 'Usuarios'], ['faltantes', 'Faltantes'], ['existencias', 'Existencias'], ['productos', 'Productos'], ['reportes', 'Reportes'], ['pedido', 'Pedido sugerido'], ['promos', 'Promociones'], ['clientes', 'Clientes'], ['envases', 'Envases'], ['dispositivos', 'Dispositivos'], ['ajustes', 'Ajustes'], ['bitacora', 'Bitácora']];
   let cuerpo = '';
   if (S.adminTab === 'usuarios') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Usuarios</h2><button class="btn primary" data-act="usuario-nuevo">Agregar usuario</button></div>
@@ -1636,6 +1773,8 @@ function vistaAdmin() {
     cuerpo = vistaPromos();
   } else if (S.adminTab === 'clientes') {
     cuerpo = vistaClientes();
+  } else if (S.adminTab === 'envases') {
+    cuerpo = vistaEnvases();
   } else if (S.adminTab === 'productos') {
     cuerpo = `<div class="row between"><h2 style="font-size:20px">Productos (${A.productos.length})</h2><div class="row"><button class="btn" data-act="importar">Importar de Excel</button><button class="btn primary" data-act="producto-nuevo">Agregar producto</button></div></div>
       <div class="card" style="overflow-x:auto"><table class="t" style="min-width:880px"><thead><tr><th scope="col" style="width:25%">Producto</th><th scope="col" style="width:12%">Categoría</th><th scope="col" style="width:13%">Código</th><th scope="col" class="r" style="width:10%">Compra</th><th scope="col" class="r" style="width:10%">Venta</th><th scope="col" class="r" style="width:11%">Utilidad</th><th scope="col" class="r" style="width:9%">Existencia</th><th scope="col" style="width:10%"><br></th></tr></thead><tbody>
@@ -1928,7 +2067,7 @@ function bloqueExtra(p) {
     <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
       <label class="field">Mínimo (avisa al llegar)<input id="p-minimo" type="number" min="0" step="1" inputmode="numeric" value="${p.minimo == null ? '' : Number(p.minimo)}"></label>
       <label class="field">Proveedor<input id="p-prov" list="provs" maxlength="80" value="${esc(p.proveedor || '')}"><datalist id="provs">${provs.map((v) => `<option value="${esc(v)}">`).join('')}</datalist></label></div>
-    ${p.es_envase ? '<input id="p-envid" type="hidden" value="">' : `<label class="field">Envase retornable${envases.length ? '' : ' (primero da de alta el envase como producto)'}<select id="p-envid"><option value="">No usa envase</option>${envases.map((x) => `<option value="${x.id}" ${x.id === p.envase_id ? 'selected' : ''}>${esc(x.nombre)} · depósito ${mxn(x.precio)}</option>`).join('')}</select></label>`}
+    ${p.es_envase ? `<label class="field">Cartón de este envase (opcional)<select id="p-envid"><option value="">Sin cartón</option>${envases.map((x) => `<option value="${x.id}" ${x.id === p.envase_id ? 'selected' : ''}>${esc(x.nombre)} · depósito ${mxn(x.precio)}</option>`).join('')}</select></label>` : `<label class="field">Envase retornable${envases.length ? '' : ' (primero da de alta el envase como producto)'}<select id="p-envid"><option value="">No usa envase</option>${envases.map((x) => `<option value="${x.id}" ${x.id === p.envase_id ? 'selected' : ''}>${esc(x.nombre)} · depósito ${mxn(x.precio)}</option>`).join('')}</select></label>`}
     </div>
     <div class="card pad stack" style="gap:8px;background:var(--soft);box-shadow:none"><b>Precio por cantidad (mayoreo)</b>
     <span class="small muted" style="font-weight:600">Ej. desde 6 piezas a $20 c/u. Se aplica solo en la caja al llegar a esa cantidad.</span>
@@ -2074,6 +2213,29 @@ async function cargarClientes() {
   try { CL.data = await api('pos_clientes', { p_token: S.sesion.token }); } catch (e) { showErr(e); }
   if (S.vista === 'admin' && S.adminTab === 'clientes') render();
 }
+// Envases: depósitos por regresar, vencidos (se quedan en la tienda) y devueltos (quién y cuándo)
+const EV = { data: null, cargando: false };
+async function cargarEnvases() {
+  if (EV.cargando) return; EV.cargando = true;
+  try { EV.data = await api('pos_envases', { p_token: S.sesion.token }); } catch (e) { showErr(e); EV.data = { pendientes: [], vencidos: [], regresados: [] }; }
+  EV.cargando = false; if (S.vista === 'admin' && S.adminTab === 'envases') render();
+}
+function vistaEnvases() {
+  if (!EV.data) { setTimeout(cargarEnvases, 0); return '<div class="empty">Cargando…</div>'; }
+  const E = EV.data; const suma = (l) => l.reduce((a, x) => a + Number(x.monto), 0);
+  const tarjeta = (t, n, m, rojo) => `<div class="card pad" style="display:flex;flex-direction:column;gap:2px"><span class="label">${t}</span><b class="num" style="font-size:26px;${rojo ? 'color:var(--red)' : ''}">${mxn(m)}</b><span class="small muted" style="font-weight:700">${n} ${n === 1 ? 'depósito' : 'depósitos'}</span></div>`;
+  const tabla = (cab, filas, vacio) => `<div class="card" style="overflow-x:auto"><table class="t"><thead><tr>${cab.map((c, i) => `<th scope="col"${i >= cab.length - 2 ? ' class="r"' : ''}>${c}</th>`).join('')}</tr></thead><tbody>${filas || `<tr><td colspan="${cab.length}"><div class="empty">${vacio}</div></td></tr>`}</tbody></table></div>`;
+  return `<div class="row between"><h2 style="font-size:20px">Envases</h2><button class="btn" data-act="envases-actualizar">Actualizar</button></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px">
+      ${tarjeta('Por regresar', E.pendientes.length, suma(E.pendientes))}${tarjeta('Vencidos (se quedan en la tienda)', E.vencidos.length, suma(E.vencidos), E.vencidos.length > 0)}${tarjeta('Devueltos a clientes', E.regresados.length, suma(E.regresados))}</div>
+    <span class="label">Por regresar</span>
+    ${tabla(['Ticket', 'Cliente', 'Envase', 'Vence', 'Depósito'], E.pendientes.map((x) => `<tr><th scope="row">#${x.ticket}<br><span class="small muted">${esc(x.codigo)}</span></th><td>${esc(x.nombre || '')}${x.cobro ? `<br><span class="small muted">cobró ${esc(x.cobro)}</span>` : ''}</td><td>${Number(x.pendientes)} × ${esc(x.envase)}</td><td class="r">${esc(fechaHoraLarga(x.vence_en))}</td><td class="r">${mxn(x.monto)}</td></tr>`).join(''), 'Nadie debe envases.')}
+    <span class="label">Vencidos (últimos 60 días)</span>
+    ${tabla(['Ticket', 'Cliente', 'Envase', 'Venció', 'Depósito'], E.vencidos.map((x) => `<tr><th scope="row">#${x.ticket}</th><td>${esc(x.nombre || '')}</td><td>${Number(x.pendientes)} × ${esc(x.envase)}</td><td class="r">${esc(fechaHoraLarga(x.vence_en))}</td><td class="r" style="color:var(--red);font-weight:800">${mxn(x.monto)}</td></tr>`).join(''), 'Ningún depósito vencido.')}
+    <span class="label">Devueltos (últimos 60 días)</span>
+    ${tabla(['Cuándo', 'Quién lo devolvió', 'Depósito', 'Envase', 'Monto'], E.regresados.map((x) => `<tr><th scope="row" style="font-weight:600">${esc(fechaHoraLarga(x.cuando))}<br><span class="small muted">ticket #${x.ticket}</span></th><td>${esc(x.quien || '')}</td><td>ticket #${x.ticket_deposito}${x.nombre ? ' · ' + esc(x.nombre) : ''}<br><span class="small muted">código ${esc(x.codigo)}</span></td><td class="r">${Number(x.cantidad)} × ${esc(x.envase)}</td><td class="r">${mxn(x.monto)}</td></tr>`).join(''), 'Todavía no se devuelve ningún depósito.')}
+    <p class="small muted" style="margin:0">El depósito sale en el ticket con un código de barras. La cajera solo lo devuelve escaneando ese código, una vez y dentro de ${Number(E.dias) || 3} días. Cada devolución les llega a ustedes en el Tablero con el nombre de quien la hizo, y cada depósito vencido también. Los envases que regresan suman a la existencia del envase, así el conteo lo cuadra.</p>`;
+}
 function vistaClientes() {
   if (!CL.data) { setTimeout(cargarClientes, 0); return '<div class="empty">Cargando…</div>'; }
   const debe = CL.data.reduce((a, c) => a + Math.max(0, Number(c.saldo)), 0);
@@ -2203,7 +2365,7 @@ document.addEventListener('click', async (ev) => {
   if (d.vista) { S.vista = d.vista; if (d.vista === 'inventario') { CT.data = null; CT.reporte = null; } if (d.vista === 'tareas') TA.hoy = null; if (d.vista === 'tablero') S.tablero = null; if (d.vista === 'metas') { MT.data = null; MT.mes = null; } if (d.vista === 'admin') S.admin = null; if (d.vista === 'caja') refrescar(true); return render(); }
   if (d.add) return agregar(d.add);
   if (d.cat) { S.categoria = d.cat; S.filtro = ''; return render(); }
-  if (d.mas) { S.ticket[+d.mas].cantidad++; return render(); }
+  if (d.mas) { const l = S.ticket[+d.mas]; if (l.max != null && l.cantidad >= l.max) return toast(`Ese depósito solo tiene ${l.max} por regresar.`, true); l.cantidad++; return render(); }
   if (d.menos) { const l = S.ticket[+d.menos]; l.cantidad--; if (l.cantidad <= 0) S.ticket.splice(+d.menos, 1); return render(); }
   if (d.quitar) { S.ticket.splice(+d.quitar, 1); return render(); }
   if (d.pagar) return pagar(d.pagar);
@@ -2270,18 +2432,10 @@ document.addEventListener('click', async (ev) => {
       const v = m[0];
       store.set('llave', v); S.llave = v; return render();
     }
-    case 'vaciar': S.ticket = []; S.precioEsp = null; return render();
+    case 'vaciar': S.ticket = []; S.precioEsp = null; S.envNombre = ''; return render();
     case 'precio-mayorista': return elegirPrecioEsp();
     case 'quitar-precio-esp': S.precioEsp = null; return render();
-    case 'devolver-envase': {
-      const env = S.productos.filter((p) => p.es_envase);
-      if (!env.length) return toast('No hay envases dados de alta. Márcalos en Administración › Productos.', true);
-      modal(`<h2>Devolver envase</h2><p class="muted" style="margin:0">El cliente regresa envases vacíos y se le devuelve el depósito.</p>
-        <div class="grid-q">${env.map((p) => `<button class="qb" data-dev="${p.id}"><b>${esc(p.nombre)}</b><span>Depósito ${mxn(p.precio)}</span></button>`).join('')}</div>
-        <button class="btn" data-act="cerrar">Cerrar</button>`);
-      $('#modal').querySelectorAll('[data-dev]').forEach((b) => (b.onclick = () => { cerrarModal(); agregar(b.dataset.dev, 'devolucion_envase'); }));
-      return;
-    }
+    case 'devolver-envase': return devolverEnvase();
     case 'retiro': {
       modal(`<h2>Retiro o gasto</h2><p class="muted" style="margin:0">Necesita autorización de un dueño.</p>
         <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"><button class="btn big" id="t-ret">Retiro de efectivo</button><button class="btn big" id="t-gas">Gasto (hielo, proveedor…)</button></div>
@@ -2298,11 +2452,13 @@ document.addEventListener('click', async (ev) => {
     case 'ticket-ultima': return S.ultimaVenta && verTicket(S.ultimaVenta);
     case 'caja-camara': {
       const c = await escanear('Escanea el producto'); if (!c) return;
+      if (esCodigoDeposito(c)) return devolverEnvase(c);
       const limpio = (x) => String(x || '').replace(/^0+/, '');
       const p = S.productos.find((x) => x.activo !== false && x.codigo_barras && (x.codigo_barras === c || limpio(x.codigo_barras) === limpio(c)));
       if (!p) return toast(`No encontré el código ${c}.`, true);
       return agregar(p.id);
     }
+    case 'envases-actualizar': EV.data = null; return render();
     case 'reporte-ver': RP.desde = $('#rp-desde').value; RP.hasta = $('#rp-hasta').value; RP.data = null; return render();
     case 'reporte-excel': return reporteExcel();
     case 'pedido-actualizar': PS.data = null; return render();
@@ -2476,6 +2632,7 @@ document.addEventListener('keydown', (ev) => {
   // Lector de código de barras: escribe el código y manda Enter
   if (ev.target.id === 'buscar' && ev.key === 'Enter') {
     const v = ev.target.value.trim(); if (!v) return;
+    if (esCodigoDeposito(v)) { ev.target.value = ''; S.filtro = ''; return devolverEnvase(v); }
     const exacto = S.productos.find((p) => p.codigo_barras && p.codigo_barras === v);
     const lista = productosFiltrados();
     if (exacto) agregar(exacto.id); else if (lista.length === 1) agregar(lista[0].id); else toast('Producto no encontrado', true);
