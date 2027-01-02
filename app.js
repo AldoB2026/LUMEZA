@@ -584,6 +584,14 @@ function agregar(id, tipo = 'producto') {
 }
 
 async function pagar(metodo) {
+  const falta = S.ticket.find((l) => {
+    if (l.tipo !== 'producto' || l.envaseVisto) return false;
+    const p = S.productos.find((x) => x.id === l.producto_id); if (!p || !p.envase_id) return false;
+    const e = S.productos.find((x) => x.id === p.envase_id);
+    const ids = [p.envase_id, e && e.envase_id].filter(Boolean);
+    return !S.ticket.some((x) => (x.tipo === 'deposito_envase' || x.tipo === 'canje_envase') && ids.includes(x.producto_id));
+  });
+  if (falta) { toast('Antes de cobrar: ¿el cliente trae el envase?'); return preguntarEnvase(S.productos.find((x) => x.id === falta.producto_id)); }
   const tot = Math.round(totalTicket() * 100) / 100;
   let pagos = null; let cliente = null;
   if (metodo === 'efectivo' && tot > 0) {
@@ -698,6 +706,7 @@ async function elegirPrecioEsp() {
 function diasEnvase() { const c = S.estado && S.estado.negocio && S.estado.negocio.config; return Number(c && c.envases && c.envases.dias) || 3; }
 function preguntarEnvase(p) {
   const e = S.productos.find((x) => x.id === p.envase_id); if (!e) return;
+  S.ticket.filter((x) => x.tipo === 'producto' && x.producto_id === p.id).forEach((x) => (x.envaseVisto = true));
   // El envase puede tener su cartón (ej. cartón de 12 Megas con todo y botellas)
   const car = e.envase_id ? S.productos.find((x) => x.id === e.envase_id && x.es_envase) : null;
   const nCar = car && (/\((\d+)/.exec(car.nombre) || [])[1];   // piezas del cartón, del nombre (ej. "Cartón Media (24 con botellas)")
