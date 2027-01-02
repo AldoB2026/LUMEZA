@@ -700,10 +700,12 @@ function preguntarEnvase(p) {
   const e = S.productos.find((x) => x.id === p.envase_id); if (!e) return;
   // El envase puede tener su cartón (ej. cartón de 12 Megas con todo y botellas)
   const car = e.envase_id ? S.productos.find((x) => x.id === e.envase_id && x.es_envase) : null;
+  const nCar = car && (/\((\d+)/.exec(car.nombre) || [])[1];   // piezas del cartón, del nombre (ej. "Cartón Media (24 con botellas)")
+  const envBtn = 'white-space:normal;line-height:1.2;text-align:center;min-width:0';
   modal(`<h2>${esc(p.nombre)}</h2><p class="muted" style="margin:0;font-weight:600">Es retornable. ¿El cliente trae el envase vacío?</p>
     <div class="row" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))">
-      <button class="btn big" id="env-si">Sí, trae envase</button><button class="btn big" id="env-no">No, cobrar depósito ${mxn(e.precio)}</button>
-      ${car ? `<button class="btn big" id="env-csi">Sí, trae ${esc(car.nombre)}</button><button class="btn big" id="env-cno">No, cobrar ${esc(car.nombre)} ${mxn(car.precio)}</button>` : ''}</div>
+      <button class="btn big" id="env-si" style="${envBtn}">Sí, trae envase</button><button class="btn big" id="env-no" style="${envBtn}">No, cobrar depósito ${mxn(e.precio)}</button>
+      ${car ? `<button class="btn big" id="env-csi" style="${envBtn}">Sí, trae cartón${nCar ? ' de ' + nCar : ''}</button><button class="btn big" id="env-cno" style="${envBtn}">No, cobrar cartón ${mxn(car.precio)}</button>` : ''}</div>
     <label class="field">Nombre del cliente (opcional, para el depósito)<input id="env-nom" maxlength="60" autocomplete="off" value="${esc(S.envNombre || '')}"></label>
     <p class="small muted" style="margin:0;font-weight:600">Si se cobra depósito, el ticket sale con un código de barras. Tiene ${diasEnvase()} días para regresar el envase con ese ticket; después ya no se le devuelve.</p>
     <button class="btn" data-act="cerrar">Ninguno</button>`);
